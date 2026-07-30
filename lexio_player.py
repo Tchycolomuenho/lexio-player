@@ -2,7 +2,8 @@
 """
 Lexio Study Player v3.8.0 — VLC embutido (standalone) + Voz neural natural (edge-tts) + Aba Pronúncia + Imagens em grande
 """
-import os, sys, json, webbrowser, subprocess, threading, re, traceback, time
+import os, sys, json, webbrowser, subprocess, threading, re, traceback, time, unicodedata
+from difflib import SequenceMatcher
 from pathlib import Path
 from datetime import datetime
 from urllib.request import urlopen, Request
@@ -81,7 +82,7 @@ try:
         QTabWidget, QTabBar, QStatusBar, QScrollArea, QSizePolicy, QDialog,
         QGraphicsOpacityEffect, QStyle, QStyleOptionSlider, QStyleOptionTab,
         QProxyStyle, QFileIconProvider, QComboBox,
-        QLayout, QWidgetItem, QSplitter, QSystemTrayIcon, QCheckBox, QSpinBox
+        QLayout, QWidgetItem, QSplitter, QSystemTrayIcon, QCheckBox, QSpinBox, QAction
     )
     from PyQt5.QtWebEngineWidgets import QWebEngineView, QWebEngineProfile, QWebEnginePage
     from PyQt5.QtWebChannel import QWebChannel
@@ -118,13 +119,16 @@ ACC_HOVER = "#cfcfcf"  # dimmer white on hover
 ON_ACC = "#000000"   # text/icon ON white accent
 
 APP_NAME = "Lexio Study Player"
-APP_VERSION = "3.21.0"
+APP_VERSION = "3.22.0"
 log(f"=== LEXIO PLAYER v{APP_VERSION} ===")  # versão REAL (o banner de cima já não tem versão hardcoded)
 DATA_DIR = Path.home() / '.lexio-player'; DATA_DIR.mkdir(exist_ok=True)
 RECENT_FILE = DATA_DIR / 'recent.json'
 STUDY_FILE = DATA_DIR / 'study-data.json'
 TOKEN_FILE = DATA_DIR / 'auth-token.json'
 REMINDER_FILE = DATA_DIR / 'reminder.json'
+MEDIA_PREFS_FILE = DATA_DIR / 'media-tutor.json'
+EXERCISE_USAGE_FILE = DATA_DIR / 'exercise-usage.json'
+FREE_DAILY_EXERCISE_LIMIT = 8
 
 SUPPORTED_VID = {'.mp4','.avi','.mkv','.mov','.wmv','.flv','.webm','.m4v','.mpg','.mpeg','.3gp','.ogv','.ts','.mts'}
 SUPPORTED_AUD = {'.mp3','.wav','.flac','.ogg','.m4a','.aac','.wma'}
@@ -4085,24 +4089,30 @@ class StudyMgr:
 
 
 class ReminderManager(QObject):
-    """Lembrete de revisão espaçada: a cada N minutos mostra uma notificação do
-    sistema com uma palavra GUARDADA que está 'a vencer' (tabela `words` da
-    conta), com a tradução e uma frase de exemplo. As palavras vêm da conta, por
-    isso precisa de login; sem sessão fica em silêncio. Liga/desliga e intervalo
-    são configuráveis na aba Ferramentas e ficam guardados em reminder.json."""
-    show_note = pyqtSignal(str, str)   # (título, corpo) — emitido p/ a GUI
+    """Agenda revisões nativas a partir do vocabulário guardado na conta.
+
+    A notificação mostra uma pergunta, nunca a resposta. O resultado da pequena
+    janela nativa é escrito na mesma linha SRS da palavra guardada.
+    """
+    review_ready = pyqtSignal(object)
 
     def __init__(self, get_header, parent=None):
         super().__init__(parent)
-        self._get_header = get_header          # callable → "Bearer ..." (ou None)
-        self._recent = []                      # palavras já mostradas (evita repetir)
+        self._get_header = get_header
+        self._recent = []
+        self._fetching = False
         cfg = self._load()
-        self.enabled = bool(cfg.get("enabled", False))
+        self.enabled = bool(cfg.get("enabled", True))
+        self.start_with_windows = bool(cfg.get("start_with_windows", True))
         self.interval_min = max(5, int(cfg.get("interval_min", 30)))
+        self._last_sent_at = float(cfg.get("last_sent_at", 0) or 0)
+        self._daily_date = str(cfg.get("daily_date", ""))
+        self._daily_count = int(cfg.get("daily_count", 0) or 0)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
         if self.enabled:
             self._timer.start(self.interval_min * 60_000)
+            QTimer.singleShot(45_000, self._tick)
 
     def _load(self):
         try:
@@ -4115,7 +4125,12 @@ class ReminderManager(QObject):
     def _save(self):
         try:
             REMINDER_FILE.write_text(json.dumps(
-                {"enabled": self.enabled, "interval_min": self.interval_min},
+                {"enabled": self.enabled,
+                 "start_with_windows": self.start_with_windows,
+                 "interval_min": self.interval_min,
+                 "last_sent_at": self._last_sent_at,
+                 "daily_date": self._daily_date,
+                 "daily_count": self._daily_count},
                 indent=2), encoding='utf-8')
         except Exception:
             pass
@@ -4127,6 +4142,10 @@ class ReminderManager(QObject):
         if self.enabled:
             self._timer.start(self.interval_min * 60_000)
 
+    def set_start_with_windows(self, on):
+        self.start_with_windows = bool(on)
+        self._save()
+
     def set_interval(self, minutes):
         self.interval_min = max(5, int(minutes))
         self._save()
@@ -4134,12 +4153,26 @@ class ReminderManager(QObject):
             self._timer.stop()
             self._timer.start(self.interval_min * 60_000)
 
-    def _tick(self):
-        if not self.enabled:
+    def request_now(self):
+        self._tick(force=True)
+
+    def snooze(self, minutes=30):
+        QTimer.singleShot(max(1, int(minutes)) * 60_000, self.request_now)
+
+    def _tick(self, force=False):
+        if not self.enabled or self._fetching:
+            return
+        today = datetime.now().date().isoformat()
+        if self._daily_date != today:
+            self._daily_date, self._daily_count = today, 0
+            self._save()
+        if not force and (self._daily_count >= 3 or
+                          time.time() - self._last_sent_at < 4 * 3600):
             return
         header = self._get_header() if self._get_header else None
         if not header:
-            return   # sem login → sem lembrete (silencioso)
+            return
+        self._fetching = True
         threading.Thread(target=self._fetch_and_emit, args=(header,), daemon=True).start()
 
     def _fetch_and_emit(self, header):
@@ -4152,34 +4185,211 @@ class ReminderManager(QObject):
                 return
             now_iso = datetime.now().isoformat()
             q = (f"{SUPABASE_URL}/rest/v1/words?user_id=eq.{uid}"
-                 f"&select=word,translation,definition,examples,due_date"
+                 f"&select=id,word,translation,definition,examples,due_date,"
+                 f"interval,ease_factor,repetitions,failure_count,status"
                  f"&order=due_date.asc&limit=40")
             hdrs = {"apikey": SUPABASE_ANON, "Authorization": header}
             r = urlopen(Request(q, headers=hdrs), timeout=20)
             rows = json.loads(r.read().decode())
             if not rows:
                 return
-            # Prefere as vencidas (due_date <= agora); se nenhuma, usa as mais próximas.
             due = [w for w in rows if (w.get("due_date") or "") <= now_iso] or rows
-            pick = next((w for w in due if w.get("word") not in self._recent), None)
+            due.sort(key=lambda w: (
+                -int(w.get("failure_count") or 0),
+                int(w.get("repetitions") or 0),
+                w.get("due_date") or "9999"))
+            pick = next((w for w in due
+                         if w.get("word") not in self._recent
+                         and (w.get("word") or "").strip()
+                         and (w.get("translation") or w.get("definition") or "").strip()), None)
             if pick is None:
                 self._recent.clear()
-                pick = due[0]
+                pick = next((w for w in due
+                             if (w.get("word") or "").strip()
+                             and (w.get("translation") or w.get("definition") or "").strip()), None)
+            if pick is None:
+                return
             self._recent.append(pick.get("word"))
             if len(self._recent) > 20:
                 self._recent.pop(0)
             word = (pick.get("word") or "").strip()
             tr = (pick.get("translation") or "").strip()
-            exs = pick.get("examples") or []
-            ex = (exs[0] if exs else "").strip()
-            body = tr
-            if ex:
-                body = (body + "\n" + ex).strip() if body else ex
-            if not body:
-                body = (pick.get("definition") or "").strip()[:140]
-            self.show_note.emit(word or T("reminder_title"), body or word)
+            definition = (pick.get("definition") or "").strip()
+            if tr:
+                prompt, answer = T("review_translate_prompt", word=word), tr
+            else:
+                prompt = T("review_recall_prompt", meaning=definition[:160])
+                answer = word
+            challenge = dict(pick)
+            challenge.update({"user_id": uid, "prompt": prompt, "answer": answer})
+            self._last_sent_at = time.time()
+            self._daily_count += 1
+            self._save()
+            self.review_ready.emit(challenge)
         except Exception as e:
             log(f"reminder fetch: {e}")
+        finally:
+            self._fetching = False
+
+    def record_result(self, challenge, correct):
+        header = self._get_header() if self._get_header else None
+        if not header or not challenge or not challenge.get("id"):
+            return
+        threading.Thread(target=self._record_result_worker,
+                         args=(header, dict(challenge), bool(correct)), daemon=True).start()
+
+    def _record_result_worker(self, header, challenge, correct):
+        try:
+            old_interval = max(0, int(challenge.get("interval") or 0))
+            repetitions = max(0, int(challenge.get("repetitions") or 0))
+            ease = max(1.3, float(challenge.get("ease_factor") or 2.5))
+            failures = max(0, int(challenge.get("failure_count") or 0))
+            if correct:
+                repetitions += 1
+                interval = 1 if repetitions == 1 else 4 if repetitions == 2 else max(1, round(old_interval * ease))
+                ease = min(3.0, ease + 0.05)
+                status = "mature" if interval >= 21 else "learning"
+            else:
+                repetitions, interval = 0, 1
+                ease = max(1.3, ease - 0.2)
+                failures += 1
+                status = "new"
+            from datetime import timedelta
+            body = {"interval": interval, "ease_factor": ease,
+                    "repetitions": repetitions, "failure_count": failures,
+                    "due_date": (datetime.now() + timedelta(days=interval)).isoformat(),
+                    "status": status}
+            url = (f"{SUPABASE_URL}/rest/v1/words?id=eq.{challenge['id']}"
+                   f"&user_id=eq.{challenge.get('user_id','')}")
+            hdrs = {"apikey": SUPABASE_ANON, "Authorization": header,
+                    "Content-Type": "application/json", "Prefer": "return=minimal"}
+            urlopen(Request(url, data=json.dumps(body).encode(), headers=hdrs,
+                            method="PATCH"), timeout=20).read()
+        except Exception as e:
+            log(f"reminder result: {e}")
+
+
+def _normalise_review_answer(value):
+    value = unicodedata.normalize("NFKD", str(value or "").casefold())
+    value = "".join(ch for ch in value if not unicodedata.combining(ch))
+    return " ".join(re.sub(r"[^\w\s]", " ", value).split())
+
+
+def _review_answer_matches(given, expected):
+    given = _normalise_review_answer(given)
+    if not given:
+        return False
+    alternatives = [x for x in re.split(r"[/;|]", str(expected or "")) if x.strip()]
+    for option in alternatives or [expected]:
+        target = _normalise_review_answer(option)
+        if not target:
+            continue
+        if given == target:
+            return True
+        if min(len(given), len(target)) >= 5 and SequenceMatcher(None, given, target).ratio() >= 0.88:
+            return True
+    return False
+
+
+class ReviewChallengeDialog(QDialog):
+    answered = pyqtSignal(object, bool)
+    snoozed = pyqtSignal()
+
+    def __init__(self, challenge):
+        super().__init__(None)
+        self.challenge = challenge
+        self._attempts = 0
+        self._recorded = False
+        self.setWindowTitle(T("review_notification_title"))
+        self.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint)
+        self.setMinimumWidth(430)
+        self.setStyleSheet(
+            f"QDialog{{background:{SRF};color:{TXT};}}"
+            f"QLabel{{color:{TXT};background:transparent;}}"
+            f"QLineEdit{{background:{ELV};color:{TXT};border:1px solid {BRD};"
+            f"border-radius:7px;padding:9px;font-size:13px;}}")
+        lo = QVBoxLayout(self); lo.setContentsMargins(20, 18, 20, 18); lo.setSpacing(12)
+        title = QLabel(T("review_notification_title"))
+        title.setStyleSheet(f"font-size:17px;font-weight:700;color:{TXT};")
+        lo.addWidget(title)
+        prompt = QLabel(str(challenge.get("prompt") or ""))
+        prompt.setWordWrap(True)
+        prompt.setStyleSheet(f"font-size:14px;color:{TXT};padding:6px 0;")
+        lo.addWidget(prompt)
+        self.answer = QLineEdit()
+        self.answer.setPlaceholderText(T("review_answer_label"))
+        self.answer.returnPressed.connect(self._check)
+        lo.addWidget(self.answer)
+        self.feedback = QLabel("")
+        self.feedback.setWordWrap(True)
+        lo.addWidget(self.feedback)
+        row = QHBoxLayout(); row.addStretch()
+        self.later_btn = QPushButton(T("review_later"))
+        self.check_btn = QPushButton(T("review_check"))
+        for btn in (self.later_btn, self.check_btn):
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setStyleSheet(
+                f"QPushButton{{background:{ELV};color:{TXT};border:1px solid {BRD};"
+                f"border-radius:7px;padding:8px 16px;font-weight:600;}}"
+                f"QPushButton:hover{{border-color:{ACC};}}")
+        self.check_btn.setStyleSheet(
+            f"QPushButton{{background:{ACC};color:{ON_ACC};border:0;border-radius:7px;"
+            f"padding:8px 18px;font-weight:700;}}")
+        self.later_btn.clicked.connect(self._later)
+        self.check_btn.clicked.connect(self._check)
+        row.addWidget(self.later_btn); row.addWidget(self.check_btn); lo.addLayout(row)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.answer.setFocus()
+
+    def _later(self):
+        self.snoozed.emit()
+        self.reject()
+
+    def _check(self):
+        if self._recorded:
+            self.accept()
+            return
+        self._attempts += 1
+        if _review_answer_matches(self.answer.text(), self.challenge.get("answer", "")):
+            self._recorded = True
+            self.feedback.setText(T("review_correct"))
+            self.feedback.setStyleSheet("color:#7ee787;font-weight:600;")
+            self.answer.setEnabled(False)
+            self.later_btn.hide()
+            self.check_btn.setText(T("review_done"))
+            self.answered.emit(self.challenge, True)
+            return
+        if self._attempts < 2:
+            self.feedback.setText(T("review_retry"))
+            self.feedback.setStyleSheet("color:#f2cc60;font-weight:600;")
+            self.answer.clear(); self.answer.setFocus()
+            return
+        self._recorded = True
+        self.feedback.setText(T("review_expected", answer=self.challenge.get("answer", "")))
+        self.feedback.setStyleSheet("color:#ff7b72;font-weight:600;")
+        self.answer.setEnabled(False)
+        self.later_btn.hide()
+        self.check_btn.setText(T("review_done"))
+        self.answered.emit(self.challenge, False)
+
+
+class OnlineMediaWindow(QMainWindow):
+    """Desktop host for the web Media workspace (YouTube, comments and URL tools)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_DeleteOnClose, False)
+        self.setWindowTitle(T("online_media"))
+        self.resize(1280, 820)
+        self.browser = QWebEngineView(self)
+        self.browser.setUrl(QUrl("https://lexio-app-five.vercel.app/app-v2"))
+        self.setCentralWidget(self.browser)
+
+    def closeEvent(self, event):
+        self.hide()
+        event.ignore()
 
 
 def _thumb_icon(up, color, size=16):
@@ -6031,6 +6241,12 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
+        self._quit_requested = False
+        self._cleanup_done = False
+        self._pending_review = None
+        self._review_dialog = None
+        self._online_media_window = None
+        self._background_notice_shown = False
         self._study_mode = False
         self._sub_names = ["", "", ""]  # nomes dos ficheiros das 3 legendas (principal/2ª/3ª)
         self._transport_overlay = None     # floating seek+controls window (study mode)
@@ -6054,7 +6270,7 @@ class MainWindow(QMainWindow):
         self.reminder = ReminderManager(
             lambda: self.chat._get_token_header() if getattr(self, "chat", None) else None,
             self)
-        self.reminder.show_note.connect(self._show_reminder_note)
+        self.reminder.review_ready.connect(self._show_review_notification)
         self._autopause_on = False
         # ── Coach AI (responsibility calls) ──
         self.coach_mgr = CoachManager(self)
@@ -6075,6 +6291,13 @@ class MainWindow(QMainWindow):
         self._auto_ex_count = 0
         self._auto_ex_every = 8         # uma atividade a cada ~8 falas ouvidas
         self._auto_ex_rotation = 0
+        media_cfg = self._load_media_prefs()
+        self._auto_tutor = bool(media_cfg.get("auto_tutor", True))
+        self._auto_tutor_count = 0
+        self._auto_tutor_every = 12
+        self._auto_tutor_inflight = False
+        self._auto_tutor_last_at = 0.0
+        self._auto_tutor_video_notes = 0
         self._tracks = []          # [{"title": str, "start_idx": int, "end_idx": int}]
         # ── Aulas (tracks): narração ao vivo enquanto o segmento toca ──
         self._lesson_active = False
@@ -6115,6 +6338,7 @@ class MainWindow(QMainWindow):
         self.engine.subtitle_entered.connect(self._lesson_on_sub)
         self.engine.subtitle_entered.connect(self._slow_voice_on_sub)
         self.engine.subtitle_entered.connect(self._auto_ex_on_sub)
+        self.engine.subtitle_entered.connect(self._auto_tutor_on_sub)
         self.tracks_ready.connect(self._on_tracks_ready)
         self.tracks_failed.connect(self._track_fail)
         self.engine.ai_loop_changed.connect(self._on_ai_loop)
@@ -6141,6 +6365,10 @@ class MainWindow(QMainWindow):
         # Route shortcut keys app-wide (so they work even when the VLC video has
         # focus) — but never when typing in the chat / notes.
         QApplication.instance().installEventFilter(self)
+        tray = self._ensure_tray()
+        if tray is not None:
+            tray.show()
+        self._sync_windows_startup()
         log("MainWindow ready")
 
     def _setup_ui(self):
@@ -6633,6 +6861,27 @@ class MainWindow(QMainWindow):
         rem_hint = QLabel(T("reminder_hint")); rem_hint.setWordWrap(True)
         rem_hint.setStyleSheet(f"color:{TMT};font-size:9px;background:transparent;margin-bottom:4px;")
         tl.addWidget(rem_hint)
+        self.startup_check = QCheckBox(T("startup_with_windows"))
+        self.startup_check.setChecked(self.reminder.start_with_windows)
+        self.startup_check.setCursor(Qt.PointingHandCursor)
+        self.startup_check.setStyleSheet(self.rem_check.styleSheet())
+        self.startup_check.toggled.connect(self._toggle_windows_startup)
+        tl.addWidget(self.startup_check)
+        self.auto_tutor_check = QCheckBox(T("auto_tutor_label"))
+        self.auto_tutor_check.setChecked(self._auto_tutor)
+        self.auto_tutor_check.setCursor(Qt.PointingHandCursor)
+        self.auto_tutor_check.setStyleSheet(self.rem_check.styleSheet())
+        self.auto_tutor_check.toggled.connect(self._toggle_auto_tutor)
+        tl.addWidget(self.auto_tutor_check)
+        tutor_hint = QLabel(T("auto_tutor_hint")); tutor_hint.setWordWrap(True)
+        tutor_hint.setStyleSheet(f"color:{TMT};font-size:9px;background:transparent;margin-bottom:4px;")
+        tl.addWidget(tutor_hint)
+        online_media_btn = yt_btn(T("online_media"), small=True)
+        online_media_btn.clicked.connect(self._open_online_media)
+        tl.addWidget(online_media_btn)
+        online_hint = QLabel(T("online_media_hint")); online_hint.setWordWrap(True)
+        online_hint.setStyleSheet(f"color:{TMT};font-size:9px;background:transparent;margin-bottom:4px;")
+        tl.addWidget(online_hint)
         # Só o essencial para um utilizador normal: exportar o que estudou, procurar
         # atualizações e "Sobre". (A chave de visão e a pasta de dados eram opções
         # técnicas/de programador que confundiam — saíram daqui.)
@@ -7616,34 +7865,75 @@ class MainWindow(QMainWindow):
             # ex_host, word_details, pron_panel — pesos (exercício maior).
             self.left_dock.setSizes([1400, 900, 900])
 
+    def _consume_exercise_allowance(self):
+        if self._is_premium_account():
+            return True
+        today = datetime.now().date().isoformat()
+        try:
+            data = (json.loads(EXERCISE_USAGE_FILE.read_text(encoding="utf-8"))
+                    if EXERCISE_USAGE_FILE.exists() else {})
+        except Exception:
+            data = {}
+        count = int(data.get("count", 0) or 0) if data.get("date") == today else 0
+        if count >= FREE_DAILY_EXERCISE_LIMIT:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Information)
+            box.setWindowTitle(T("exercise_limit_title"))
+            box.setText(T("exercise_limit_body"))
+            upgrade = box.addButton(T("upgrade_premium"), QMessageBox.AcceptRole)
+            box.addButton(T("review_later"), QMessageBox.RejectRole)
+            box.exec_()
+            if box.clickedButton() == upgrade:
+                webbrowser.open("https://lexio-app-five.vercel.app/app")
+            return False
+        try:
+            EXERCISE_USAGE_FILE.write_text(
+                json.dumps({"date": today, "count": count + 1}, indent=2),
+                encoding="utf-8")
+        except Exception as e:
+            log(f"exercise usage save: {e}")
+        return True
+
     def _open_exercise(self):
         if not self.engine.subs_loaded() or not self.engine._last_sub:
             self._notify(T("need_sub_for_tool")); return
+        if not self._consume_exercise_allowance():
+            return
         self._dock_exercise(ExerciseDialog(self, self.engine))
 
     def _open_fluency(self):
         if not self.engine.subs_loaded():
             self._notify(T("need_sub_for_tool")); return
+        if not self._consume_exercise_allowance():
+            return
         self._dock_exercise(FluencyDialog(self, self.engine))
 
     def _open_paraphrase(self):
         if not self.engine.subs_loaded():
             self._notify(T("need_sub_for_tool")); return
+        if not self._consume_exercise_allowance():
+            return
         self._dock_exercise(ParaphraseDialog(self, self.engine))
 
     def _open_describe_scene(self):
         if not self.engine.subs_loaded():
             self._notify(T("need_sub_for_tool")); return
+        if not self._consume_exercise_allowance():
+            return
         self._dock_exercise(DescribeDialog(self, self.engine, mode="scene"))
 
     def _open_describe_take(self):
         if not self.engine.subs_loaded():
             self._notify(T("need_sub_for_tool")); return
+        if not self._consume_exercise_allowance():
+            return
         self._dock_exercise(DescribeDialog(self, self.engine, mode="take"))
 
     def _open_dialogue(self):
         if not self.engine.subs_loaded():
             self._notify(T("need_sub_for_tool")); return
+        if not self._consume_exercise_allowance():
+            return
         self._dock_exercise(DialogueDialog(self, self.engine))
 
     # ── Exercícios automáticos ao longo do filme (toggle) ──
@@ -7879,6 +8169,16 @@ class MainWindow(QMainWindow):
         self._notify(T("listening_paused"))
         if not sub:
             self._listening_pending = False; return
+        if not self._consume_exercise_allowance():
+            self._listening_mode = False
+            self._listening_pending = False
+            self.overlay._hide_subs = False
+            if hasattr(self, "btn_listening"):
+                self.btn_listening.setChecked(False)
+            self.overlay.update()
+            try: self.engine.play()
+            except Exception: pass
+            return
         self.chat._add_msg(T("listening_question"), "system")
         self._ask_listening_question(sub)
 
@@ -8183,6 +8483,110 @@ class MainWindow(QMainWindow):
         if row < 0 or row >= len(self._tracks):
             return
         self._start_lesson(row)
+
+    # ── Tutor IA automático: intervenções estratégicas durante qualquer filme ──
+    def _load_media_prefs(self):
+        try:
+            if MEDIA_PREFS_FILE.exists():
+                data = json.loads(MEDIA_PREFS_FILE.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else {}
+        except Exception as e:
+            log(f"media prefs load: {e}")
+        return {}
+
+    def _save_media_prefs(self, **changes):
+        data = self._load_media_prefs()
+        data.update(changes)
+        try:
+            MEDIA_PREFS_FILE.write_text(
+                json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception as e:
+            log(f"media prefs save: {e}")
+
+    def _toggle_auto_tutor(self, on):
+        self._auto_tutor = bool(on)
+        self._auto_tutor_count = 0
+        self._save_media_prefs(auto_tutor=self._auto_tutor)
+
+    def _auth_payload(self):
+        import base64
+        try:
+            header = self.chat._get_token_header() if hasattr(self, "chat") else None
+            if not header:
+                return {}
+            token = header.split(" ", 1)[1]
+            part = token.split(".")[1]
+            part += "=" * (-len(part) % 4)
+            return json.loads(base64.urlsafe_b64decode(part).decode())
+        except Exception:
+            return {}
+
+    def _is_premium_account(self):
+        payload = self._auth_payload()
+        meta = payload.get("user_metadata") or {}
+        return str(meta.get("subscription_status") or "").lower() == "active"
+
+    def _auto_tutor_budget_available(self):
+        if self._is_premium_account():
+            return self._auto_tutor_video_notes < 10
+        cfg = self._load_media_prefs()
+        today = datetime.now().date().isoformat()
+        count = int(cfg.get("daily_note_count", 0) or 0) if cfg.get("daily_note_date") == today else 0
+        if count >= 4:
+            return False
+        self._save_media_prefs(daily_note_date=today, daily_note_count=count + 1)
+        return True
+
+    def _auto_tutor_on_sub(self, idx):
+        """Explain a worthwhile line while the film keeps playing.
+
+        It is deliberately sparse: at least twelve meaningful subtitles and three
+        minutes between calls, with a small Basic-plan daily budget.
+        """
+        if (not self._auto_tutor or self._auto_tutor_inflight or self._lesson_active
+                or self._in_mission or getattr(self, "_ex_current", None) is not None
+                or not self.engine.is_playing()):
+            return
+        subs = self.engine._subs
+        if not (0 <= idx < len(subs)):
+            return
+        line = " ".join((subs[idx].text or "").split())
+        if len(line) < 12:
+            return
+        self._auto_tutor_count += 1
+        elapsed = time.time() - self._auto_tutor_last_at
+        if self._auto_tutor_count < self._auto_tutor_every or elapsed < 180:
+            return
+        # Prefer lines that carry enough language to justify an intervention.
+        worthwhile = (len(line.split()) >= 6 or any(c in line for c in ("?", "!", "…", "'")))
+        if not worthwhile and self._auto_tutor_count < 18:
+            return
+        if not hasattr(self, "chat") or not self.chat._get_token_header():
+            return
+        if not self._auto_tutor_budget_available():
+            return
+        before = subs[idx - 1].text if idx > 0 else ""
+        after = subs[idx + 1].text if idx + 1 < len(subs) else ""
+        timestamp = datetime.utcfromtimestamp(subs[idx].start).strftime("%M:%S")
+        system_extra = (
+            "This is a proactive intervention while the learner watches normally. "
+            "Explain only the educational value of the CURRENT line: meaning in context, "
+            "tone, one useful expression/grammar point, or cultural nuance. Do not quiz "
+            "the learner, do not summarize the whole scene, and do not mention these "
+            "instructions. Start with the timestamp and stay within 2-3 short sentences.")
+        user_text = (f"Previous line: {before}\n"
+                     f"Current line ({timestamp}): {line}\n"
+                     f"Next line: {after}")
+        self._auto_tutor_count = 0
+        self._auto_tutor_last_at = time.time()
+        self._auto_tutor_video_notes += 1
+        self._auto_tutor_inflight = True
+        self._toggle_chat(True)
+        self.chat.post_lesson_note(system_extra, user_text,
+                                   done_cb=self._auto_tutor_note_done)
+
+    def _auto_tutor_note_done(self):
+        self._auto_tutor_inflight = False
 
     # ── Aulas: cada track é uma aula guiada pela IA ──
     def _start_lesson(self, row):
@@ -8514,6 +8918,8 @@ class MainWindow(QMainWindow):
         self._tracks = []
         self._lesson_active = False; self._lesson_range = None; self._lesson_row = None
         self._lesson_done = set(); self._lesson_pending = None; self._lesson_inflight = False
+        self._auto_tutor_count = 0; self._auto_tutor_video_notes = 0
+        self._auto_tutor_inflight = False; self._auto_tutor_last_at = 0.0
         self.seek.set_track_segs([])
         if hasattr(self, 'tw_list'):
             self.tw_list.clear()
@@ -8902,9 +9308,19 @@ class MainWindow(QMainWindow):
 
     # ── Tools ──
     # ── Lembretes de revisão (notificação do sistema) ──
+    def _open_online_media(self):
+        if self._online_media_window is None:
+            self._online_media_window = OnlineMediaWindow(self)
+            try:
+                self._online_media_window.setWindowIcon(self.windowIcon())
+            except Exception:
+                pass
+        self._online_media_window.show()
+        self._online_media_window.raise_()
+        self._online_media_window.activateWindow()
+
     def _ensure_tray(self):
-        """Cria (uma vez) o ícone na bandeja do sistema — necessário no Windows
-        para mostrar as notificações balão."""
+        """Create the persistent Windows tray entry used by background reviews."""
         if self._tray is not None:
             return self._tray
         if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -8918,23 +9334,103 @@ class MainWindow(QMainWindow):
                     ico = QIcon(_p); break
         self._tray = QSystemTrayIcon(ico, self)
         self._tray.setToolTip(APP_NAME)
-        self._tray.activated.connect(lambda _r: (self.showNormal(), self.raise_(), self.activateWindow()))
+        menu = QMenu()
+        open_action = QAction(T("tray_open"), menu)
+        review_action = QAction(T("tray_review_now"), menu)
+        quit_action = QAction(T("tray_quit"), menu)
+        open_action.triggered.connect(self._open_main_window)
+        review_action.triggered.connect(self._open_pending_review)
+        quit_action.triggered.connect(self._quit_from_tray)
+        menu.addAction(open_action)
+        menu.addAction(review_action)
+        menu.addSeparator()
+        menu.addAction(quit_action)
+        self._tray.setContextMenu(menu)
+        self._tray.activated.connect(self._on_tray_activated)
+        self._tray.messageClicked.connect(self._open_pending_review)
         return self._tray
+
+    def _on_tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self._open_main_window()
+
+    def _open_main_window(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
 
     def _toggle_reminders(self, on):
         self.reminder.set_enabled(on)
         tray = self._ensure_tray()
         if tray is not None:
-            tray.setVisible(bool(on))
+            tray.show()
+        self._sync_windows_startup()
 
-    def _show_reminder_note(self, title, body):
+    def _show_review_notification(self, challenge):
+        self._pending_review = challenge
         tray = self._ensure_tray()
         if tray is None:
             return
         if not tray.isVisible():
             tray.show()
-        tray.showMessage(title or T("reminder_title"), body or "",
-                         QSystemTrayIcon.Information, 12000)
+        body = f"{challenge.get('prompt', T('review_waiting'))}\n{T('review_notification_click')}"
+        tray.showMessage(T("review_notification_title"), body,
+                         QSystemTrayIcon.Information, 18000)
+
+    def _open_pending_review(self):
+        if self._review_dialog is not None and self._review_dialog.isVisible():
+            self._review_dialog.raise_()
+            self._review_dialog.activateWindow()
+            return
+        if not self._pending_review:
+            self.reminder.request_now()
+            return
+        dlg = ReviewChallengeDialog(self._pending_review)
+        self._review_dialog = dlg
+        dlg.answered.connect(self._record_review_result)
+        dlg.snoozed.connect(self._snooze_pending_review)
+        dlg.finished.connect(lambda _r: setattr(self, "_review_dialog", None))
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _record_review_result(self, challenge, correct):
+        self.reminder.record_result(challenge, correct)
+        self._pending_review = None
+
+    def _snooze_pending_review(self):
+        self._pending_review = None
+        self.reminder.snooze(30)
+
+    def _toggle_windows_startup(self, on):
+        self.reminder.set_start_with_windows(on)
+        self._sync_windows_startup()
+
+    def _sync_windows_startup(self):
+        if os.name != "nt" or not getattr(sys, "frozen", False):
+            return
+        try:
+            import winreg
+            path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0,
+                                winreg.KEY_SET_VALUE) as key:
+                if self.reminder.start_with_windows and self.reminder.enabled:
+                    command = f'"{sys.executable}" --background'
+                    winreg.SetValueEx(key, "LexioStudyPlayer", 0, winreg.REG_SZ, command)
+                else:
+                    try:
+                        winreg.DeleteValue(key, "LexioStudyPlayer")
+                    except FileNotFoundError:
+                        pass
+        except Exception as e:
+            log(f"startup sync: {e}")
+
+    def _quit_from_tray(self):
+        self._quit_requested = True
+        self._shutdown_player()
+        if self._tray is not None:
+            self._tray.hide()
+        QApplication.instance().quit()
 
     # ── Coach AI call handler ──
     def _on_coach_call(self, level, word):
@@ -9093,9 +9589,37 @@ class MainWindow(QMainWindow):
         else: super().keyPressEvent(e)
 
     def closeEvent(self, e):
-        try: self._push_player_session()   # grava a sessão final p/ a IA da web saber
-        except Exception: pass
-        self.engine.cleanup(); super().closeEvent(e)
+        if not self._quit_requested and QSystemTrayIcon.isSystemTrayAvailable():
+            try:
+                if self.engine.is_playing():
+                    self.engine.pause()
+                if hasattr(self, "overlay"):
+                    self.overlay.hide()
+            except Exception:
+                pass
+            self.hide()
+            e.ignore()
+            tray = self._ensure_tray()
+            if tray is not None and not self._background_notice_shown:
+                self._background_notice_shown = True
+                tray.showMessage(APP_NAME, T("tray_background"),
+                                 QSystemTrayIcon.Information, 8000)
+            return
+        self._shutdown_player()
+        e.accept()
+
+    def _shutdown_player(self):
+        if self._cleanup_done:
+            return
+        self._cleanup_done = True
+        try:
+            self._push_player_session()
+        except Exception:
+            pass
+        try:
+            self.engine.cleanup()
+        except Exception as e:
+            log(f"player cleanup: {e}")
 
     # ── Sessões do player → player_sessions (atividade que a IA da web lê) ──
     def _roll_session(self, new_video):
@@ -9372,6 +9896,7 @@ def main():
         QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
         QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
         app = QApplication(sys.argv)
+        app.setQuitOnLastWindowClosed(False)
         app.setApplicationName(APP_NAME); app.setStyle("Fusion")
         ensure_gui_invoker()   # cria o invocador GUI na main thread (entrega de workers)
         # App / taskbar icon. On Windows the taskbar groups by AppUserModelID, so
@@ -9432,8 +9957,12 @@ def main():
                     break
         except Exception as _e:
             log(f"dark titlebar failed: {_e}")
-        w.show()
-        log("window.show() OK")
+        app.aboutToQuit.connect(w._shutdown_player)
+        if "--background" not in sys.argv:
+            w.show()
+            log("window.show() OK")
+        else:
+            log("background startup OK")
         # Garante que a língua atual da UI — mesmo as não-embutidas (ex.: Farsi) —
         # tem TODAS as strings: preenche em background, na cache, só as chaves que
         # faltarem (ex.: exercícios novos) e avisa para reiniciar se preencheu algo.
