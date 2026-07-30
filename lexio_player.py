@@ -119,7 +119,7 @@ ACC_HOVER = "#cfcfcf"  # dimmer white on hover
 ON_ACC = "#000000"   # text/icon ON white accent
 
 APP_NAME = "Lexio Study Player"
-APP_VERSION = "3.22.0"
+APP_VERSION = "3.22.1"
 log(f"=== LEXIO PLAYER v{APP_VERSION} ===")  # versão REAL (o banner de cima já não tem versão hardcoded)
 DATA_DIR = Path.home() / '.lexio-player'; DATA_DIR.mkdir(exist_ok=True)
 RECENT_FILE = DATA_DIR / 'recent.json'
@@ -2346,8 +2346,53 @@ class VideoOverlay(QWidget):
         # when keyboard focus is on the native video.
         self.toggle_fullscreen.emit()
 
+    def _wrap_card_text(self, text, col_w, max_lines=6):
+        """Wrap a Twitch card by rendered pixel width instead of source newlines."""
+        font = QFont("Inter", 11)
+        fm = QFontMetrics(font)
+        space_w = fm.horizontalAdvance(" ")
+        available = max(70, col_w - 96)  # left padding + persistent button rail
+        lines = []
+        truncated = False
+        paragraphs = str(text or "").replace("\r", "").split("\n")
+        for paragraph_index, paragraph in enumerate(paragraphs):
+            words = [word for word in paragraph.split(" ") if word]
+            current, current_w = [], 0
+            for word_index, word in enumerate(words):
+                rendered = fm.elidedText(word, Qt.ElideRight, available)
+                width = fm.horizontalAdvance(rendered)
+                addition = width + (space_w if current else 0)
+                if current and current_w + addition > available:
+                    lines.append(" ".join(current))
+                    if len(lines) >= max_lines:
+                        truncated = True
+                        break
+                    current, current_w = [], 0
+                current.append(rendered)
+                current_w += width + (space_w if len(current) > 1 else 0)
+                if word_index < len(words) - 1 and len(lines) >= max_lines:
+                    truncated = True
+                    break
+            if truncated:
+                break
+            if current:
+                lines.append(" ".join(current))
+            if len(lines) >= max_lines and paragraph_index < len(paragraphs) - 1:
+                truncated = True
+                break
+        if not lines:
+            lines = [""]
+        if len(lines) > max_lines:
+            lines = lines[:max_lines]
+            truncated = True
+        if truncated:
+            last = lines[-1].rstrip(" …")
+            lines[-1] = fm.elidedText(last + " …", Qt.ElideRight, available)
+        return lines
+
     def _card_rects(self):
-        """Yield (i, card, col_w, y, h, now) for visible cards, bottom→top.
+        """Yield newest cards first, bottom→top, with real wrapped text.
+
         Cards live inside the VISIBLE part of the video (active rect): anchored
         to its right edge, stacked ABOVE the subtitle (no overlap), so they never
         land on black bars, screen corners or off-screen window areas."""
@@ -2364,17 +2409,24 @@ class VideoOverlay(QWidget):
         sub_reserve = 2 * line_h + 14 + margin_b   # 2-line subtitle box + gap (+ transport)
         y = ay1 - sub_reserve - 8
         now = time.time()
-        for i, card in enumerate(self._cards):
-            nlines = max(len(card.text.split('\n')), 1)
-            h = nlines * 18 + 20  # card height (text + padding, no username header)
+        # Newest first is critical: an old stack must never push the current,
+        # potentially long subtitle off-screen.
+        for i in range(len(self._cards) - 1, -1, -1):
+            card = self._cards[i]
+            available_h = y - ay0 - 4
+            if available_h < 38:
+                break
+            max_lines = max(1, min(6, int((available_h - 20) // 18)))
+            wrapped_lines = self._wrap_card_text(card.text, col_w, max_lines)
+            h = max(38, len(wrapped_lines) * 18 + 20)
             y -= h + 4
             if y < ay0:
                 break
-            yield (i, card, col_w, y, h, now)
+            yield (i, card, col_w, y, h, now, wrapped_lines)
 
     def _hit_test_vocab(self, pos):
         ax0, ay0, ax1, ay1 = self._active_rect()
-        for i, card, cw, y, h, now in self._card_rects():
+        for i, card, cw, y, h, now, _lines in self._card_rects():
             x = ax1 - cw - 20  # match margin=20 in paintEvent
             if x <= pos.x() <= x + cw and y <= pos.y() <= y + h:
                 return i
@@ -2624,7 +2676,7 @@ class VideoOverlay(QWidget):
         col_w = min(350, int((ax1 - ax0) * 0.4))
         margin = 20  # right margin from the visible video's right edge
 
-        for i, card, cw, y, h, _ in self._card_rects():
+        for i, card, cw, y, h, _, wrapped_lines in self._card_rects():
             # Full opacity — no fade-out. Cards persist until newer cards push them
             # out (count-based), so they never vanish on pause.
             alpha = 230
@@ -2657,16 +2709,15 @@ class VideoOverlay(QWidget):
             fmc = QFontMetrics(base_font)
             sp_w = fmc.horizontalAdvance(" ")
             card.word_rects = []
-            lines = card.text.split('\n')
             # Reserva uma faixa à direita para os botões (♪ / + / AI / ✓) — sem isto o
             # texto comprido passava POR BAIXO dos botões ("botões em cima das letras").
             text_right = cur_x + col_w - 82
             # Text starts close to the top of the card (no username header)
             text_y_offset = 6
-            for li, line in enumerate(lines[:2]):
+            for li, line in enumerate(wrapped_lines):
                 wx = cur_x + 14
                 wy = y + text_y_offset + li * 18
-                words = line[:70].split(" ")
+                words = line.split(" ")
                 marks = mark_tokens(words)
                 for word, mk in zip(words, marks):
                     if not word:
@@ -3950,7 +4001,7 @@ class ChatPanel(QWidget):
             if scroll:
                 QTimer.singleShot(50, lambda: scroll.verticalScrollBar().setValue(scroll.verticalScrollBar().maximum()))
         if done_cb:
-            try: done_cb()
+            try: done_cb(text)
             except Exception as e: log(f"lesson done_cb err: {e}")
 
     # ── Promote a video-vocab word to the user's MAIN account vocabulary ──
@@ -5127,6 +5178,56 @@ class AddWordDialog(QDialog):
         self.accept()
 
 
+class TutorInterventionPanel(QDialog):
+    """Docked pause card shown after a proactive AI explanation."""
+    practice_requested = pyqtSignal()
+
+    def __init__(self, parent, line, explanation):
+        super().__init__(parent)
+        self.setWindowTitle(T("auto_tutor_intervention"))
+        self.setMinimumSize(300, 280)
+        self.setStyleSheet(f"background:{BG};")
+        lo = QVBoxLayout(self); lo.setContentsMargins(20, 18, 20, 18); lo.setSpacing(12)
+
+        title = QLabel(T("auto_tutor_intervention"))
+        title.setStyleSheet(f"color:{TXT};font-size:16px;font-weight:700;background:transparent;")
+        lo.addWidget(title)
+
+        line_title = QLabel(T("auto_tutor_current_line"))
+        line_title.setStyleSheet(f"color:{TMT};font-size:10px;font-weight:600;background:transparent;")
+        lo.addWidget(line_title)
+        line_label = QLabel(f"“{line}”")
+        line_label.setWordWrap(True)
+        line_label.setStyleSheet(
+            f"color:{TS2};font-size:13px;font-style:italic;background:{ELV};"
+            f"border:1px solid {BRD};border-radius:8px;padding:10px;")
+        lo.addWidget(line_label)
+
+        explanation_label = QLabel(explanation)
+        explanation_label.setWordWrap(True)
+        explanation_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        explanation_label.setStyleSheet(
+            f"color:{TXT};font-size:13px;line-height:1.35;background:transparent;padding:4px 0;")
+        lo.addWidget(explanation_label, 1)
+
+        buttons = QHBoxLayout(); buttons.setSpacing(8)
+        practise = QPushButton(T("auto_tutor_practice"))
+        cont = QPushButton(T("auto_tutor_continue"))
+        for btn in (practise, cont):
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setStyleSheet(
+                f"QPushButton{{background:{ELV};color:{TXT};border:1px solid {BRD};"
+                f"border-radius:8px;padding:9px 13px;font-weight:600;}}"
+                f"QPushButton:hover{{border-color:{ACC};background:{HVR};}}")
+        cont.setStyleSheet(
+            f"QPushButton{{background:{ACC};color:{ON_ACC};border:0;border-radius:8px;"
+            f"padding:9px 15px;font-weight:700;}}QPushButton:hover{{background:{ACC_HOVER};}}")
+        practise.clicked.connect(self.practice_requested.emit)
+        cont.clicked.connect(self.accept)
+        buttons.addWidget(practise); buttons.addStretch(); buttons.addWidget(cont)
+        lo.addLayout(buttons)
+
+
 class ExerciseDialog(QDialog):
     """AI-generated comprehension exercise from the current subtitle.
     Multiple-choice question with 4 options. Uses DeepSeek."""
@@ -6298,6 +6399,9 @@ class MainWindow(QMainWindow):
         self._auto_tutor_inflight = False
         self._auto_tutor_last_at = 0.0
         self._auto_tutor_video_notes = 0
+        self._auto_tutor_was_playing = False
+        self._auto_tutor_hold_for_exercise = False
+        self._auto_tutor_line = ""
         self._tracks = []          # [{"title": str, "start_idx": int, "end_idx": int}]
         # ── Aulas (tracks): narração ao vivo enquanto o segmento toca ──
         self._lesson_active = False
@@ -8538,7 +8642,7 @@ class MainWindow(QMainWindow):
         return True
 
     def _auto_tutor_on_sub(self, idx):
-        """Explain a worthwhile line while the film keeps playing.
+        """Pause and explain a worthwhile line, then wait for explicit input.
 
         It is deliberately sparse: at least twelve meaningful subtitles and three
         minutes between calls, with a small Basic-plan daily budget.
@@ -8581,12 +8685,65 @@ class MainWindow(QMainWindow):
         self._auto_tutor_last_at = time.time()
         self._auto_tutor_video_notes += 1
         self._auto_tutor_inflight = True
+        self._auto_tutor_was_playing = self.engine.is_playing()
+        self._auto_tutor_line = line
+        try:
+            self.engine.pause()
+        except Exception as e:
+            log(f"auto tutor pause: {e}")
+        try:
+            self.overlay.flash(T("auto_tutor_paused"), 4.0)
+        except Exception:
+            pass
         self._toggle_chat(True)
         self.chat.post_lesson_note(system_extra, user_text,
                                    done_cb=self._auto_tutor_note_done)
 
-    def _auto_tutor_note_done(self):
+    def _auto_tutor_note_done(self, explanation=None):
         self._auto_tutor_inflight = False
+        explanation = str(explanation or "").strip()
+        if not explanation:
+            self._resume_after_auto_tutor()
+            return
+        panel = TutorInterventionPanel(
+            self, self._auto_tutor_line or self.engine.nearest_sub_text(), explanation)
+        panel.practice_requested.connect(self._auto_tutor_start_exercise)
+        self._dock_exercise(panel, on_close=self._resume_after_auto_tutor)
+
+    def _auto_tutor_start_exercise(self):
+        """Replace the explanation card with a rotating Media exercise.
+
+        The tutor's pause is preserved until that exercise closes, and the normal
+        Basic/Premium allowance is enforced before any AI request is created.
+        """
+        if not self.engine.subs_loaded():
+            return
+        if not self._consume_exercise_allowance():
+            return
+        self._auto_tutor_hold_for_exercise = True
+        factories = (ExerciseDialog, FluencyDialog, ParaphraseDialog)
+        factory = factories[self._auto_ex_rotation % len(factories)]
+        self._auto_ex_rotation += 1
+        try:
+            exercise = factory(self, self.engine)
+            self._dock_exercise(exercise, on_close=self._resume_after_auto_tutor)
+        except Exception as e:
+            self._auto_tutor_hold_for_exercise = False
+            log(f"auto tutor exercise: {e}")
+            self._resume_after_auto_tutor()
+
+    def _resume_after_auto_tutor(self):
+        if self._auto_tutor_hold_for_exercise:
+            self._auto_tutor_hold_for_exercise = False
+            return
+        should_resume = self._auto_tutor_was_playing
+        self._auto_tutor_was_playing = False
+        self._auto_tutor_line = ""
+        if should_resume:
+            try:
+                self.engine.play()
+            except Exception as e:
+                log(f"auto tutor resume: {e}")
 
     # ── Aulas: cada track é uma aula guiada pela IA ──
     def _start_lesson(self, row):
@@ -8674,7 +8831,7 @@ class MainWindow(QMainWindow):
         user_text = (f"Previous line: {ctx_before}\nCurrent line ({ts}): {line}")
         self.chat.post_lesson_note(sys_extra, user_text, done_cb=self._lesson_note_done)
 
-    def _lesson_note_done(self):
+    def _lesson_note_done(self, _text=None):
         """Uma nota da IA terminou — liberta a fila e trata a legenda pendente."""
         self._lesson_inflight = False
         if not self._lesson_active:
@@ -8920,6 +9077,8 @@ class MainWindow(QMainWindow):
         self._lesson_done = set(); self._lesson_pending = None; self._lesson_inflight = False
         self._auto_tutor_count = 0; self._auto_tutor_video_notes = 0
         self._auto_tutor_inflight = False; self._auto_tutor_last_at = 0.0
+        self._auto_tutor_was_playing = False; self._auto_tutor_hold_for_exercise = False
+        self._auto_tutor_line = ""
         self.seek.set_track_segs([])
         if hasattr(self, 'tw_list'):
             self.tw_list.clear()
