@@ -3,6 +3,7 @@
 Lexio Study Player v3.8.0 — VLC embutido (standalone) + Voz neural natural (edge-tts) + Aba Pronúncia + Imagens em grande
 """
 import os, sys, json, webbrowser, subprocess, threading, re, traceback, time, unicodedata
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from difflib import SequenceMatcher
 from pathlib import Path
 from datetime import datetime
@@ -119,7 +120,7 @@ ACC_HOVER = "#cfcfcf"  # dimmer white on hover
 ON_ACC = "#000000"   # text/icon ON white accent
 
 APP_NAME = "Lexio Study Player"
-APP_VERSION = "3.22.1"
+APP_VERSION = "3.22.2"
 log(f"=== LEXIO PLAYER v{APP_VERSION} ===")  # versão REAL (o banner de cima já não tem versão hardcoded)
 DATA_DIR = Path.home() / '.lexio-player'; DATA_DIR.mkdir(exist_ok=True)
 RECENT_FILE = DATA_DIR / 'recent.json'
@@ -128,6 +129,7 @@ TOKEN_FILE = DATA_DIR / 'auth-token.json'
 REMINDER_FILE = DATA_DIR / 'reminder.json'
 MEDIA_PREFS_FILE = DATA_DIR / 'media-tutor.json'
 EXERCISE_USAGE_FILE = DATA_DIR / 'exercise-usage.json'
+CORPUS_CACHE_FILE = DATA_DIR / 'corpus-cache.json'
 FREE_DAILY_EXERCISE_LIMIT = 8
 
 SUPPORTED_VID = {'.mp4','.avi','.mkv','.mov','.wmv','.flv','.webm','.m4v','.mpg','.mpeg','.3gp','.ogv','.ts','.mts'}
@@ -2470,6 +2472,9 @@ class VideoOverlay(QWidget):
         # line (not the visible bottom) so the cards keep the same lowest point whether
         # or not a main subtitle is currently showing — no more up/down jump.
         self._sub_top = self._sub_zone_top(ay0, ay1)
+        # Rebuilt every frame. Otherwise a hidden/changed subtitle could retain
+        # invisible hit targets from a previous frame.
+        self._sub_word_rects = []
 
         # ── LOOP badge (clear feedback that the A-B loop is active) ──
         if self._loop_active:
@@ -2553,8 +2558,8 @@ class VideoOverlay(QWidget):
                     cur.append((word, mk)); cur_w += add
                 if cur:
                     lines.append(cur)
-                if len(lines) > 2:                  # cap at 2 lines, mark the cut
-                    lines = lines[:2]; lines[1].append(("…", None))
+                # Keep every line. Long captions used to be cut after the second
+                # line, which hid precisely the vocabulary the user wanted to click.
 
                 def line_width(ln):
                     return (sum(fm.horizontalAdvance(wd) for wd, _ in ln)
@@ -2579,8 +2584,6 @@ class VideoOverlay(QWidget):
                         c.append(wd); cw += add
                     if c:
                         out.append(" ".join(c))
-                    if len(out) > 2:
-                        out = out[:2]; out[1] = out[1] + " …"
                     return out
 
                 l2_lines = _wrap_plain(self._current_sub2) if self._current_sub2 else []
@@ -2606,17 +2609,19 @@ class VideoOverlay(QWidget):
                 p.setPen(Qt.NoPen); p.setBrush(QColor(0, 0, 0, 200))
                 p.drawRoundedRect(sx, sy, sw, box_h, 8, 8)
 
-                # Original (branco) — palavra a palavra; tinge palavras-chave (sem
-                # sublinhar). Só os cartões Twitch têm palavras clicáveis para detalhes.
-                self._sub_word_rects = []
+                # Original — palavra a palavra. Key words/expressions use the same
+                # underline + click target as Twitch cards and the AI chat.
                 for li, ln in enumerate(lines):
                     lx = acx - line_width(ln) // 2
                     ly = sy + 7 + li * line_h
                     for word, mk in ln:
                         ww = fm.horizontalAdvance(word)
-                        if mk and mk["color"]:
+                        if mk and mk.get("color"):
                             p.setPen(QColor(mk["color"]))
-                            p.setFont(sub_font)  # no underline
+                            p.setFont(ul_sub if mk.get("underline") else sub_font)
+                            if mk.get("key"):
+                                self._sub_word_rects.append(
+                                    (lx, ly, ww, line_h, mk.get("click") or word))
                         else:
                             p.setPen(QColor(255, 255, 255)); p.setFont(sub_font)
                         p.drawText(QRect(lx, ly, ww + 4, line_h), Qt.AlignLeft | Qt.AlignVCenter, word)
@@ -3765,12 +3770,13 @@ class ChatPanel(QWidget):
         if href.startswith("lexioword:"):
             from urllib.parse import unquote
             word = unquote(href.split(":", 1)[1])
-            mw = self.parent()
+            # ChatPanel is reparented into an intermediate layout QWidget. Using
+            # parent() therefore stopped at that container and silently missed the
+            # MainWindow. window() always resolves the actual top-level player.
+            mw = self.window()
             try:
-                if mw and hasattr(mw, "word_details"):
-                    mw.word_details.show_for(word)
-                    if hasattr(mw, "_balance_left_dock"):
-                        mw._balance_left_dock()
+                if mw and hasattr(mw, "_show_word_details"):
+                    mw._show_word_details(word)
             except Exception as e:
                 log(f"marked word: {e}")
         else:
@@ -3793,6 +3799,18 @@ class ChatPanel(QWidget):
         if scroll:
             QTimer.singleShot(50, lambda: scroll.verticalScrollBar().setValue(scroll.verticalScrollBar().maximum()))
 
+        # Capture Qt/VLC state on the GUI thread before the network worker starts.
+        mw = self.window()
+        video_name = None
+        scene_context = ""
+        try:
+            if mw and hasattr(mw, "engine") and mw.engine.path():
+                video_name = Path(mw.engine.path()).name
+            if mw and hasattr(mw, "_scene_context_text"):
+                scene_context = mw._scene_context_text(before=10, after=7)
+        except Exception as e:
+            log(f"chat scene context: {e}")
+
         def work():
             try:
                 # Contexto que faz a IA CONHECER o utilizador a partir do uso do
@@ -3802,7 +3820,10 @@ class ChatPanel(QWidget):
                          "Teach in depth: when a word, phrase or expression comes up, give (1) a clear meaning, "
                          "(2) 1–2 natural EXAMPLE sentences, (3) common COLLOCATIONS / how it's really used, "
                          "(4) close SYNONYMS and any useful antonyms, and (5) register or nuance (formal/informal, "
-                         "tone) when relevant. Point out related expressions and frequent mistakes.",
+                         "tone) when relevant. Point out related expressions and frequent mistakes. When scene "
+                         "context is available, also explain how the line connects to what came before and after, "
+                         "speaker intention/emotion, literal versus implied meaning, relevant grammar and cultural "
+                         "nuance. Separate facts supported by the dialogue from inference.",
                          "Keep it well organised and skimmable: short paragraphs or simple bullet lines, never a wall of text. "
                          "Don't over-explain trivial words; go deep only where it helps. Always end by inviting a follow-up question."]
                 if self._user_name:
@@ -3810,10 +3831,13 @@ class ChatPanel(QWidget):
                 if self._activity_summary:
                     parts.append("What you already know about this user (across the Lexio web app "
                                  "and desktop player): " + self._activity_summary)
-                video_name = None
-                if self.parent() and hasattr(self.parent(), 'engine') and self.parent().engine.path():
-                    video_name = Path(self.parent().engine.path()).name
+                if video_name:
                     parts.append(f"They are currently watching: {video_name}")
+                if scene_context:
+                    parts.append(
+                        "Use this timestamped subtitle window as the primary scene context. "
+                        "Analyse the surrounding lines before answering; do not treat the "
+                        "selected word or sentence in isolation:\n" + scene_context)
                 try:
                     _vf = DATA_DIR / 'saved-vocab.json'
                     if _vf.exists():
@@ -3884,8 +3908,9 @@ class ChatPanel(QWidget):
                     parts.append(f"The user's name is {self._user_name}.")
                 if self._activity_summary:
                     parts.append("User activity: " + self._activity_summary)
-                if self.parent() and hasattr(self.parent(), 'engine') and self.parent().engine.path():
-                    vn = Path(self.parent().engine.path()).name
+                mw = self.window()
+                if mw and hasattr(mw, 'engine') and mw.engine.path():
+                    vn = Path(mw.engine.path()).name
                     parts.append(f"Currently watching: {vn}")
                 try:
                     _vf = DATA_DIR / 'saved-vocab.json'
@@ -3903,7 +3928,7 @@ class ChatPanel(QWidget):
                     hdrs["Authorization"] = auth_header
                 msgs = [{"role": "system", "content": ctx},
                         {"role": "user", "content": user_text}]
-                payload = {"model": "deepseek-chat", "max_tokens": 800, "temperature": 0.3,
+                payload = {"model": "deepseek-chat", "max_tokens": 1200, "temperature": 0.3,
                            "feature": "evaluation", "messages": msgs}
                 body = json.dumps(payload).encode()
                 ctx_ssl = ssl._create_unverified_context()
@@ -3938,7 +3963,7 @@ class ChatPanel(QWidget):
 
     # ── Narração ao vivo das aulas (tracks) ──
     def post_lesson_note(self, system_extra, user_text, done_cb=None):
-        """Pede à IA uma explicação curta da cena/legenda atual e larga-a no chat
+        """Pede à IA uma explicação contextual da cena/legenda atual e larga-a no chat
         como mensagem do tutor. Uma chamada por legenda (modo 'ao vivo'). Reaproveita
         o caminho de entrega na GUI via lesson_result. done_cb corre na GUI no fim."""
         self.welcome.hide()
@@ -3950,25 +3975,32 @@ class ChatPanel(QWidget):
         scroll = self.findChild(QScrollArea)
         if scroll:
             QTimer.singleShot(50, lambda: scroll.verticalScrollBar().setValue(scroll.verticalScrollBar().maximum()))
+        mw = self.window()
+        video_name = None
+        try:
+            if mw and hasattr(mw, "engine") and mw.engine.path():
+                video_name = Path(mw.engine.path()).name
+        except Exception:
+            pass
         def work():
             try:
                 target = (getattr(self, "_user_target", "") or "").strip()
-                tgt_clause = (f"the language the learner is studying ({target})" if target
-                              else "the language being learned (the language of the film's subtitles)")
+                fluent = native_language_name()
                 parts = [
                     "You are Lexio's in-player AI tutor giving a LIVE, guided lesson over a video "
-                    "for a language learner. Explain what is happening in the scene, the context, "
-                    "tone, cultural references and any tricky vocabulary or expressions.",
-                    f"Give the lesson IN {tgt_clause}: write your explanation in that target language so "
-                    "the learner stays immersed — this is a real lesson, not a translation into their "
-                    "own language. Keep it natural but GRADED to their level: short, clear sentences, "
-                    "and briefly gloss any hard word/expression. Only when something is genuinely "
-                    f"confusing, add a tiny clarification in {native_language_name()} in parentheses. "
-                    "Be warm and SHORT (2-4 sentences). Plain prose, no headings, no lists."]
+                    "for a language learner. Analyse all supplied surrounding dialogue before answering.",
+                    f"Write the full explanation in the learner's fluent language ({fluent}). "
+                    f"Keep quoted dialogue and examples in the learning language "
+                    f"({target or 'the subtitle language'}), followed by a clear explanation in {fluent}.",
+                    "Give a complete, scene-specific explanation: what is happening, how the current "
+                    "line connects to earlier and later lines, literal and implied meaning, speaker "
+                    "intention and emotion, tone/register, useful vocabulary/idioms, relevant grammar, "
+                    "cultural references, and common learner traps. Clearly label uncertainty instead "
+                    "of inventing plot facts. Use short sections or bullets so it remains readable."]
                 if self._user_name:
                     parts.append(f"The user's name is {self._user_name}.")
-                if self.parent() and hasattr(self.parent(), 'engine') and self.parent().engine.path():
-                    parts.append("They are watching: " + Path(self.parent().engine.path()).name)
+                if video_name:
+                    parts.append("They are watching: " + video_name)
                 parts.append(system_extra)
                 ctx = "\n".join(parts)
                 hdrs = {"Content-Type": "application/json"}
@@ -3976,7 +4008,7 @@ class ChatPanel(QWidget):
                 if auth: hdrs["Authorization"] = auth
                 msgs = [{"role": "system", "content": ctx},
                         {"role": "user", "content": user_text}]
-                payload = {"model": "deepseek-chat", "max_tokens": 320, "temperature": 0.4,
+                payload = {"model": "deepseek-chat", "max_tokens": 1000, "temperature": 0.35,
                            "feature": "chat", "messages": msgs}
                 r = urlopen(Request(f"{LEXIO_API}/api/deepseek-chat",
                                     data=json.dumps(payload).encode(), headers=hdrs), timeout=30)
@@ -4590,6 +4622,172 @@ class RatedThumb(QWidget):
 # MAIN WINDOW
 # ═══════════════════════════════════════════════════════════════════════════
 
+def _post_lexio_json(path, payload, timeout=12):
+    """Small fault-tolerant client for the web corpus proxy endpoints."""
+    try:
+        req = Request(
+            f"{LEXIO_API}{path}",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", "User-Agent": APP_NAME},
+        )
+        return json.loads(urlopen(req, timeout=timeout).read().decode())
+    except Exception as e:
+        log(f"corpus {path}: {e}")
+        return {}
+
+
+def _clean_corpus_text(value):
+    text = re.sub(r"<[^>]+>", "", str(value or ""))
+    return " ".join(text.replace("\r", " ").replace("\n", " ").split()).strip()
+
+
+_CORPUS_CACHE_LOCK = threading.Lock()
+_CORPUS_CACHE_TTL = 7 * 24 * 60 * 60
+
+
+def _corpus_cache_get(key):
+    try:
+        with _CORPUS_CACHE_LOCK:
+            if not CORPUS_CACHE_FILE.exists():
+                return None
+            data = json.loads(CORPUS_CACHE_FILE.read_text(encoding="utf-8"))
+            item = data.get(key) if isinstance(data, dict) else None
+            if item and time.time() - float(item.get("saved_at", 0)) < _CORPUS_CACHE_TTL:
+                return item.get("value")
+    except Exception as e:
+        log(f"corpus cache read: {e}")
+    return None
+
+
+def _corpus_cache_put(key, value):
+    try:
+        with _CORPUS_CACHE_LOCK:
+            try:
+                data = (json.loads(CORPUS_CACHE_FILE.read_text(encoding="utf-8"))
+                        if CORPUS_CACHE_FILE.exists() else {})
+            except Exception:
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            data[key] = {"saved_at": time.time(), "value": value}
+            if len(data) > 300:
+                ordered = sorted(
+                    data.items(), key=lambda item: float(item[1].get("saved_at", 0)),
+                    reverse=True)
+                data = dict(ordered[:300])
+            CORPUS_CACHE_FILE.write_text(
+                json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except Exception as e:
+        log(f"corpus cache write: {e}")
+
+
+def fetch_authentic_corpus(word, language_code="en", title=""):
+    """Fetch real usage concurrently from the same sources as the web sidebar."""
+    lang = (language_code or "en").lower().split("-")[0]
+    cache_key = json.dumps(
+        [unicodedata.normalize("NFKC", str(word)).casefold().strip(), lang,
+         unicodedata.normalize("NFKC", str(title)).casefold().strip()],
+        ensure_ascii=False)
+    cached = _corpus_cache_get(cache_key)
+    if cached is not None:
+        return cached
+    # The web app consolidates every provider behind media-search (Vercel has a
+    # strict function count). Keep the Player on the same public contract so
+    # Podscan/OpenSubtitles/Sketch Engine/Wordnik/Tatoeba/Bluesky/Data365 and
+    # verified YouTube transcripts behave exactly like the web sidebar.
+    specs = {
+        "find-scene": ("/api/media-search", {
+            "type": "find-scene", "query": word, "languageCode": lang,
+            "maxExamples": 5, "title": title}),
+        "youtube": ("/api/media-search", {
+            "type": "authentic-examples", "word": word, "langCode": lang,
+            "context": title, "limit": 5}),
+        "fluent": ("/api/media-search", {
+            "type": "fluent-examples", "query": word,
+            "languageCode": lang, "limit": 16}),
+    }
+    results = {}
+    with ThreadPoolExecutor(max_workers=len(specs), thread_name_prefix="lexio-corpus") as pool:
+        pending = {
+            pool.submit(_post_lexio_json, path, payload, 35): name
+            for name, (path, payload) in specs.items()
+        }
+        for future in as_completed(pending):
+            name = pending[future]
+            try:
+                results[name] = future.result() or {}
+            except Exception as e:
+                log(f"corpus future {name}: {e}")
+                results[name] = {}
+
+    examples = []
+    seen = set()
+
+    def add(text, source, attribution="", context_before="", context_after=""):
+        clean = _clean_corpus_text(text)
+        key = unicodedata.normalize("NFKC", clean).casefold()
+        if len(clean) < 8 or len(clean) > 600 or key in seen:
+            return
+        seen.add(key)
+        examples.append({
+            "text": clean,
+            "source": source,
+            "attribution": _clean_corpus_text(attribution),
+            "context_before": _clean_corpus_text(context_before),
+            "context_after": _clean_corpus_text(context_after),
+        })
+
+    # Provider order is intentional: verified scene dialogue and transcripts
+    # first. The fluent endpoint already ranks Podscan/OpenSubtitles before the
+    # supplemental corpora, preserving the web sidebar's provider order.
+    for item in results.get("find-scene", {}).get("examples", []) or []:
+        where = item.get("title", "")
+        if item.get("season") is not None:
+            where += f" · S{item.get('season')}E{item.get('episode')}"
+        add(
+            item.get("sentence"), "Find Scene", where,
+            item.get("contextBefore", ""), item.get("contextAfter", ""))
+    for item in results.get("youtube", {}).get("examples", []) or []:
+        where = " · ".join(
+            x for x in (item.get("title", ""), item.get("channel", "")) if x)
+        add(
+            item.get("text"), "YouTube transcript", where,
+            item.get("contextBefore", ""), item.get("contextAfter", ""))
+
+    fluent = results.get("fluent", {}) or {}
+    for item in fluent.get("examples", []) or []:
+        add(
+            item.get("text"),
+            item.get("sourceLabel") or item.get("source") or "Corpus",
+            item.get("attribution") or item.get("title") or "",
+            item.get("contextBefore", ""),
+            item.get("contextAfter", ""),
+        )
+
+    insights = fluent.get("insights", {}) or {}
+    related = insights.get("related", {}) or {}
+    definitions = insights.get("definitions", []) or []
+    collocations = (
+        related.get("collocation", [])
+        or related.get("same-context", [])
+        or related.get("phrase", [])
+        or []
+    )
+    packed = {
+        "examples": examples[:16],
+        "definition": (definitions[0].get("text", "") if definitions else ""),
+        "part_of_speech": (definitions[0].get("partOfSpeech", "") if definitions else ""),
+        "synonyms": related.get("synonym", []) or related.get("same-context", []) or [],
+        "antonyms": related.get("antonym", []) or [],
+        "collocations": collocations,
+        "frequency": insights.get("frequency"),
+        "corpus": insights.get("corpus"),
+        "sources": fluent.get("sources", {}),
+    }
+    _corpus_cache_put(cache_key, packed)
+    return packed
+
+
 class WordDetailsPanel(QWidget):
     """Rich word-details panel like the web VocabSidebar: word + audio, phonetic,
     type, meaning, one example at a time (prev/next) with an image that
@@ -4597,12 +4795,13 @@ class WordDetailsPanel(QWidget):
     _ready = pyqtSignal(object, object)
     _img_ready = pyqtSignal(object)    # (example_index, image_bytes)
     _tts_done = pyqtSignal()           # áudio pronto/falhou → parar o spinner do botão
+    closed = pyqtSignal()
 
     def __init__(self, parent, chat):
         super().__init__(parent)
         self._chat = chat
         self._word = ""; self._lang = "en"; self._meaning = ""
-        self._examples = []; self._ex_idx = 0
+        self._examples = []; self._example_meta = []; self._ex_idx = 0
         self._tts_player = None; self._tts_inst = None
         # ── Spinner de "a processar" para os botões ouvir/youglish ──
         self._spin_frames = ["◜", "◝", "◟", "◞"]  # arco a rodar
@@ -4626,7 +4825,7 @@ class WordDetailsPanel(QWidget):
         close = QPushButton("×"); close.setFixedSize(24, 24); close.setCursor(Qt.PointingHandCursor)
         close.setStyleSheet(f"QPushButton{{background:transparent;border:none;color:{TMT};font-size:17px;}}"
                             f"QPushButton:hover{{color:{TXT};}}")
-        close.clicked.connect(self.hide); hl.addWidget(close)
+        close.clicked.connect(self._close_panel); hl.addWidget(close)
         lo.addWidget(hdr)
 
         scroll = QScrollArea(); scroll.setWidgetResizable(True)
@@ -4692,6 +4891,17 @@ class WordDetailsPanel(QWidget):
         self.ex_text = QLabel(""); self.ex_text.setWordWrap(True)
         self.ex_text.setStyleSheet(f"color:{TXT};font-size:13px;font-style:italic;font-family:'Inter','Segoe UI',sans-serif;background:transparent;")
         exl.addWidget(self.ex_text)
+        self.ex_source = QLabel(""); self.ex_source.setWordWrap(True)
+        self.ex_source.setStyleSheet(
+            f"color:{TMT};font-size:10px;font-family:'Inter','Segoe UI',sans-serif;"
+            "background:transparent;")
+        exl.addWidget(self.ex_source)
+        self.ex_context = QLabel(""); self.ex_context.setWordWrap(True)
+        self.ex_context.setStyleSheet(
+            f"color:{TS2};font-size:11px;font-family:'Inter','Segoe UI',sans-serif;"
+            f"background:{ELV};border-left:2px solid {BRD};padding:5px 7px;")
+        self.ex_context.hide()
+        exl.addWidget(self.ex_context)
         # Image thumbnails (web AI-sidebar style): a few small, friendly-sized
         # pictures of THIS example — each with 👍/👎 rating that biases future picks.
         self.img_status = QLabel("")
@@ -4736,42 +4946,106 @@ class WordDetailsPanel(QWidget):
         self._img_ready.connect(self._on_img)
         self.hide()
 
+    def _close_panel(self):
+        self.hide()
+        self.closed.emit()
+
     def show_for(self, word):
-        self._word = word; self._lang = "en"; self._examples = []; self._ex_idx = 0
+        self._word = word; self._lang = "en"; self._examples = []; self._example_meta = []
+        self._ex_idx = 0
         self.word_lbl.setText(word); self.meta_lbl.setText(""); self.meaning_lbl.setText("")
         self.extra_lbl.setText(T("loading_details")); self.ex_box.hide()
         self.show(); fade_in(self, 200)
-        threading.Thread(target=self._worker, args=(word,), daemon=True).start()
-
-    def _worker(self, word):
+        lang = (getattr(self._chat, "_user_target", "") or
+                load_account_langs().get("target") or "en")
+        title = ""; context = ""
+        mw = self.window()
         try:
+            if mw and hasattr(mw, "engine") and mw.engine.path():
+                title = Path(mw.engine.path()).stem
+            if mw and hasattr(mw, "_scene_context_text"):
+                context = mw._scene_context_text(before=10, after=7)
+        except Exception as e:
+            log(f"details context: {e}")
+        threading.Thread(
+            target=self._worker,
+            args=(word, str(lang)[:5], title, context),
+            daemon=True,
+        ).start()
+
+    def _worker(self, word, lang, title, context):
+        def dictionary_ai():
             nat = native_language_name()   # língua nativa do utilizador (herda da conta)
             sys_p = (
                 f"You are a bilingual dictionary for a learner whose native language is {nat}. "
+                "Use the supplied scene context to choose the exact sense; never explain the "
+                "word as if it were isolated when context is present. "
                 "Detect the language of the given word/phrase. Reply ONLY with compact JSON, no prose:\n"
                 '{"word":"<lemma>","lang":"<ISO 639-1>","phonetic":"<IPA>","type":"<noun/verb/adj/adv/phrase>",'
-                '"meaning":"<clear definition in the word OWN language>",'
+                f'"meaning":"<clear contextual meaning explained in {nat}>",'
                 '"examples":["<ex1 in the word language>","<ex2>","<ex3>"],'
                 f'"synonyms":[{{"word":"<syn>","translation":"<{nat}>"}}],'
                 f'"collocations":[{{"phrase":"<colloc>","translation":"<{nat}>"}}],'
                 f'"note":"<short usage note in {nat}>"}}')
             body = json.dumps({"model": "deepseek-chat", "max_tokens": 900, "temperature": 0.2,
                 "messages": [{"role": "system", "content": sys_p},
-                             {"role": "user", "content": f'Word/phrase: "{word}"'}]}).encode()
+                             {"role": "user", "content":
+                              f'Word/phrase: "{word}"\nVideo/title: {title}\n'
+                              f'Surrounding subtitle context:\n{context[:5000]}'}]}).encode()
             r = urlopen(Request(f"{LEXIO_API}/api/deepseek-chat", data=body,
                                 headers={"Content-Type": "application/json"}), timeout=45)
             d = json.loads(r.read().decode())
             raw = (d.get("text") or "").strip().strip("`")
-            self._ready.emit(json.loads(raw[raw.find("{"):raw.rfind("}") + 1]), None)
+            return json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
+
+        try:
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="lexio-details") as pool:
+                ai_future = pool.submit(dictionary_ai)
+                corpus_future = pool.submit(fetch_authentic_corpus, word, lang, title)
+                ai_data = None; ai_error = None
+                try:
+                    ai_data = ai_future.result()
+                except Exception as e:
+                    ai_error = str(e)
+                    log(f"word details AI: {e}")
+                try:
+                    corpus = corpus_future.result()
+                except Exception as e:
+                    corpus = {}
+                    log(f"word details corpus: {e}")
+            data = ai_data or {
+                "word": word,
+                "lang": lang,
+                "phonetic": "",
+                "type": corpus.get("part_of_speech", ""),
+                "meaning": corpus.get("definition", ""),
+                "examples": [],
+                "synonyms": [],
+                "collocations": [],
+                "note": "",
+            }
+            data["_request_word"] = word
+            data["_authentic_examples"] = corpus.get("examples", [])
+            data["_corpus"] = corpus
+            if not data.get("meaning") and not data.get("_authentic_examples"):
+                raise RuntimeError(ai_error or "No dictionary or corpus response")
+            self._ready.emit(data, None)
         except Exception as e:
             log(f"word details: {e}")
-            self._ready.emit(None, str(e))
+            self._ready.emit(None, {"word": word, "message": str(e)})
 
     @staticmethod
     def _esc(x):
         return str(x).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
     def _on_ready(self, data, err):
+        requested = (data or {}).get("_request_word") if isinstance(data, dict) else None
+        if requested and requested != self._word:
+            return
+        if isinstance(err, dict):
+            if err.get("word") != self._word:
+                return
+            err = err.get("message")
         if err or not data:
             self.extra_lbl.setText(T("details_failed")); return
         self._lang = (data.get("lang") or "en")[:5]
@@ -4780,14 +5054,43 @@ class WordDetailsPanel(QWidget):
                                                        self._esc(data.get("type", ""))] if x]))
         self.meaning_lbl.setText(data.get("meaning", ""))
         self._meaning = data.get("meaning", "")
-        self._examples = [e for e in (data.get("examples") or []) if e][:3]
+        self._examples = []
+        self._example_meta = []
+        seen_examples = set()
+
+        def add_example(text, source, attribution="", context_before="", context_after=""):
+            clean = _clean_corpus_text(text)
+            key = unicodedata.normalize("NFKC", clean).casefold()
+            if not clean or key in seen_examples:
+                return
+            seen_examples.add(key)
+            self._examples.append(clean)
+            self._example_meta.append({
+                "source": source or "Lexio",
+                "attribution": _clean_corpus_text(attribution),
+                "context_before": _clean_corpus_text(context_before),
+                "context_after": _clean_corpus_text(context_after),
+            })
+
+        # Real, provider-backed occurrences come first. AI examples remain as a
+        # reliable fallback when a corpus has no result for a rare expression.
+        for item in data.get("_authentic_examples", []) or []:
+            if isinstance(item, dict):
+                add_example(
+                    item.get("text"), item.get("source"), item.get("attribution"),
+                    item.get("context_before"), item.get("context_after"))
+        for example in data.get("examples", []) or []:
+            add_example(example, "Lexio IA", "exemplo pedagógico")
+        self._examples = self._examples[:16]
+        self._example_meta = self._example_meta[:16]
         if self._examples:
             self.ex_box.show(); self._show_example(0)
         else:
             self.ex_box.hide()
         lbl = lambda t: f"<p style='color:{TMT};font-size:11px;font-weight:700;letter-spacing:.04em;margin:8px 0 4px 0'>{t}</p>"
         parts = []
-        syns = data.get("synonyms") or []
+        corpus = data.get("_corpus") or {}
+        syns = data.get("synonyms") or corpus.get("synonyms") or []
         if syns:
             parts.append(lbl(T("synonyms")) + "<p style='margin:0 0 6px 0;line-height:1.7'>")
             for sy in syns[:6]:
@@ -4797,14 +5100,20 @@ class WordDetailsPanel(QWidget):
                              + (f" <span style='color:{TMT}'>— {self._esc(tr)}</span>" if tr else "") + "<br>")
             parts.append("</p>")
         colls = data.get("collocations") or []
+        if not colls:
+            colls = corpus.get("collocations") or []
         if colls:
             parts.append(lbl(T("collocations")) + "<p style='margin:0 0 6px 0;line-height:1.7'>")
             for c in colls[:6]:
-                ph = c.get("phrase", "") if isinstance(c, dict) else c
+                ph = (c.get("phrase") or c.get("word") or "") if isinstance(c, dict) else c
                 tr = c.get("translation", "") if isinstance(c, dict) else ""
                 parts.append(f"{self._esc(ph)}"
                              + (f" <span style='color:{TMT}'>— {self._esc(tr)}</span>" if tr else "") + "<br>")
             parts.append("</p>")
+        if corpus.get("cefr") or corpus.get("registers"):
+            meta = [str(corpus.get("cefr") or "")]
+            meta += [str(x) for x in (corpus.get("registers") or []) if x]
+            parts.append(lbl("CORPUS") + f"<p style='margin:0;color:{TXT}'>{self._esc(' · '.join(x for x in meta if x))}</p>")
         if data.get("note"):
             parts.append(lbl(T("note")) + f"<p style='margin:0;color:{TXT}'>{self._esc(data['note'])}</p>")
         self.extra_lbl.setText("".join(parts))
@@ -4816,6 +5125,21 @@ class WordDetailsPanel(QWidget):
         self._ex_idx = idx
         ex = self._examples[idx]
         self.ex_text.setText(f"“{ex}”")
+        meta = self._example_meta[idx] if idx < len(self._example_meta) else {}
+        source = meta.get("source", "")
+        attribution = meta.get("attribution", "")
+        self.ex_source.setText(" · ".join(x for x in (source, attribution) if x))
+        context_parts = []
+        if meta.get("context_before"):
+            context_parts.append(f"← {meta['context_before']}")
+        if meta.get("context_after"):
+            context_parts.append(f"→ {meta['context_after']}")
+        if context_parts:
+            self.ex_context.setText("\n".join(context_parts))
+            self.ex_context.show()
+        else:
+            self.ex_context.clear()
+            self.ex_context.hide()
         self.ex_counter.setText(f"{idx + 1} / {len(self._examples)}")
         self.ex_prev.setEnabled(idx > 0); self.ex_next.setEnabled(idx < len(self._examples) - 1)
         for t in self._thumbs:
@@ -5925,7 +6249,7 @@ class DescribeDialog(QDialog):
         # Nome da língua-ALVO (a que o utilizador está a aprender) p/ a IA escrever a
         # descrição-modelo NELA (e não na nativa). Vem da conta via _content_lang().
         try:
-            mw = self.parent()
+            mw = self.window()
             tgt_name = i18n.language_en_name(mw._content_lang()) if mw and hasattr(mw, "_content_lang") else ""
         except Exception:
             tgt_name = ""
@@ -6023,11 +6347,10 @@ class DescribeDialog(QDialog):
         """Clique numa palavra/expressão sublinhada na descrição-modelo → abre Detalhes."""
         if href and href.startswith("lexioword:"):
             from urllib.parse import unquote
-            mw = self.parent()
+            mw = self.window()
             try:
-                if mw and hasattr(mw, "word_details"):
-                    mw.word_details.show_for(unquote(href.split(":", 1)[1]))
-                    if hasattr(mw, "_balance_left_dock"): mw._balance_left_dock()
+                if mw and hasattr(mw, "_show_word_details"):
+                    mw._show_word_details(unquote(href.split(":", 1)[1]))
             except Exception as e:
                 log(f"describe marked word: {e}")
 
@@ -7005,9 +7328,8 @@ class MainWindow(QMainWindow):
         self.chat.setMinimumWidth(300)
         # Floating word-details panel (click an underlined subtitle word)
         self.word_details = WordDetailsPanel(self, self.chat)
-        self.overlay.word_clicked.connect(self.word_details.show_for)
-        # Ao mostrar os detalhes com um exercício já aberto, repartir a coluna em 2.
-        self.overlay.word_clicked.connect(lambda *_: self._balance_left_dock())
+        self.overlay.word_clicked.connect(self._show_word_details)
+        self.word_details.closed.connect(self._balance_left_dock)
         self.chat.setMaximumWidth(420)
         # Aba Pronúncia — ouvir a legenda atual em várias velocidades (voz natural)
         self.pron_panel = PronunciationPanel(self)
@@ -7966,8 +8288,29 @@ class MainWindow(QMainWindow):
         maior parte; detalhes/pronúncia ficam por baixo. Os escondidos são ignorados pelo
         QSplitter, por isso quando só há um, ele ocupa a coluna toda."""
         if hasattr(self, "left_dock"):
+            visible = any(w.isVisible() for w in (
+                getattr(self, "ex_host", None),
+                getattr(self, "word_details", None),
+                getattr(self, "pron_panel", None),
+            ) if w is not None)
+            self.left_dock.setMinimumWidth(330 if visible else 0)
             # ex_host, word_details, pron_panel — pesos (exercício maior).
             self.left_dock.setSizes([1400, 900, 900])
+            self.left_dock.updateGeometry()
+
+    def _show_word_details(self, word):
+        """Open the shared Details sidebar from subtitles, Twitch cards or rich text."""
+        word = " ".join(str(word or "").split()).strip()
+        if not word or not hasattr(self, "word_details"):
+            return
+        if getattr(self, "_study_mode", False) or self.isFullScreen():
+            try:
+                self._exit_study_mode()
+            except Exception as e:
+                log(f"details exit study: {e}")
+        self.word_details.show_for(word)
+        self.left_dock.show()
+        self._balance_left_dock()
 
     def _consume_exercise_allowance(self):
         if self._is_premium_account():
@@ -8589,6 +8932,35 @@ class MainWindow(QMainWindow):
         self._start_lesson(row)
 
     # ── Tutor IA automático: intervenções estratégicas durante qualquer filme ──
+    def _scene_context_text(self, idx=None, before=8, after=6):
+        """Return a timestamped scene window with the current line clearly marked."""
+        subs = getattr(self.engine, "_subs", None) or []
+        if not subs:
+            return ""
+        if idx is None:
+            try:
+                idx = self.engine._sub_idx_at(self.engine.get_pos())
+            except Exception:
+                idx = -1
+            if idx is None or idx < 0:
+                idx = getattr(self.engine, "_last_sub_idx", -1)
+        if idx is None or not (0 <= idx < len(subs)):
+            return ""
+        start = max(0, idx - max(1, int(before)))
+        end = min(len(subs), idx + max(1, int(after)) + 1)
+        rows = []
+        for pos in range(start, end):
+            sub = subs[pos]
+            text = " ".join(str(sub.text or "").split())
+            if not text:
+                continue
+            total = max(0, int(sub.start))
+            stamp = (f"{total // 3600:02d}:{(total % 3600) // 60:02d}:{total % 60:02d}"
+                     if total >= 3600 else f"{total // 60:02d}:{total % 60:02d}")
+            marker = "CURRENT → " if pos == idx else ""
+            rows.append(f"{marker}[{stamp}] {text}")
+        return "\n".join(rows)
+
     def _load_media_prefs(self):
         try:
             if MEDIA_PREFS_FILE.exists():
@@ -8669,18 +9041,21 @@ class MainWindow(QMainWindow):
             return
         if not self._auto_tutor_budget_available():
             return
-        before = subs[idx - 1].text if idx > 0 else ""
-        after = subs[idx + 1].text if idx + 1 < len(subs) else ""
         timestamp = datetime.utcfromtimestamp(subs[idx].start).strftime("%M:%S")
         system_extra = (
             "This is a proactive intervention while the learner watches normally. "
-            "Explain only the educational value of the CURRENT line: meaning in context, "
-            "tone, one useful expression/grammar point, or cultural nuance. Do not quiz "
-            "the learner, do not summarize the whole scene, and do not mention these "
-            "instructions. Start with the timestamp and stay within 2-3 short sentences.")
-        user_text = (f"Previous line: {before}\n"
-                     f"Current line ({timestamp}): {line}\n"
-                     f"Next line: {after}")
+            f"Write the entire explanation in the learner's fluent language "
+            f"({native_language_name()}); keep quoted dialogue in its original language. "
+            "Analyse the whole supplied scene window before explaining the CURRENT line. "
+            "Cover: literal and implied meaning in this exact scene, connection to the "
+            "surrounding action, speaker intention/emotion/tone, useful vocabulary or "
+            "idiom, grammar where relevant, register, and cultural nuance. Distinguish "
+            "facts visible in the dialogue from reasonable inference. Do not quiz the "
+            "learner and do not mention these instructions. Start with the timestamp. "
+            "Be complete but structured in short paragraphs or bullets.")
+        scene_context = self._scene_context_text(idx, before=10, after=7)
+        user_text = (f"Scene subtitle window:\n{scene_context}\n\n"
+                     f"Line to explain at {timestamp}: {line}")
         self._auto_tutor_count = 0
         self._auto_tutor_last_at = time.time()
         self._auto_tutor_video_notes += 1

@@ -206,7 +206,7 @@ STRINGS = {
     "tray_background": {"en": "Lexio is still running in the background for vocabulary reviews.", "pt": "O Lexio continua em segundo plano para as revisões de vocabulário."},
     "startup_with_windows": {"en": "Start with Windows", "pt": "Iniciar com o Windows"},
     "auto_tutor_label": {"en": "Automatic AI tutor during films", "pt": "Tutor IA automático durante os filmes"},
-    "auto_tutor_hint": {"en": "Lexio pauses at strategic moments, explains the line and waits for you to continue or practise it.", "pt": "O Lexio pausa em momentos estratégicos, explica a fala e espera que continues ou a pratiques."},
+    "auto_tutor_hint": {"en": "Lexio pauses at strategic moments, analyses the full scene in your fluent language and waits for you to continue or practise.", "pt": "O Lexio pausa em momentos estratégicos, analisa toda a cena na tua língua fluente e espera que continues ou pratiques."},
     "auto_tutor_paused": {"en": "AI Tutor paused the film", "pt": "O Tutor IA pausou o filme"},
     "auto_tutor_intervention": {"en": "AI Tutor intervention", "pt": "Intervenção do Tutor IA"},
     "auto_tutor_current_line": {"en": "Current line", "pt": "Fala atual"},
