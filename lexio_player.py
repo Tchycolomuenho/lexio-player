@@ -120,7 +120,7 @@ ACC_HOVER = "#cfcfcf"  # dimmer white on hover
 ON_ACC = "#000000"   # text/icon ON white accent
 
 APP_NAME = "Lexio Study Player"
-APP_VERSION = "3.22.2"
+APP_VERSION = "3.22.3"
 log(f"=== LEXIO PLAYER v{APP_VERSION} ===")  # versão REAL (o banner de cima já não tem versão hardcoded)
 DATA_DIR = Path.home() / '.lexio-player'; DATA_DIR.mkdir(exist_ok=True)
 RECENT_FILE = DATA_DIR / 'recent.json'
@@ -4178,6 +4178,19 @@ class ReminderManager(QObject):
     janela nativa é escrito na mesma linha SRS da palavra guardada.
     """
     review_ready = pyqtSignal(object)
+    preferences_changed = pyqtSignal(object)
+
+    ACCOUNT_PREFS_KEY = "lexio_notification_preferences"
+    FEEDBACK_QUEUE_KEY = "lexio_pending_review_feedback"
+    DEFAULT_ACCOUNT_PREFS = {
+        "enabled": False,
+        "dueWordsReminder": True,
+        "reminderTime": "09:00",
+        "reminderDays": [0, 1, 2, 3, 4, 5, 6],
+        "quietStart": "22:00",
+        "quietEnd": "07:00",
+        "cooldownMinutes": 60,
+    }
 
     def __init__(self, get_header, parent=None):
         super().__init__(parent)
@@ -4193,9 +4206,11 @@ class ReminderManager(QObject):
         self._daily_count = int(cfg.get("daily_count", 0) or 0)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
-        if self.enabled:
-            self._timer.start(self.interval_min * 60_000)
-            QTimer.singleShot(45_000, self._tick)
+        # O player fica residente e consulta a preferência da Conta mesmo quando
+        # os lembretes estão desligados localmente. Assim, ligá-los na web passa a
+        # ter efeito sem ser preciso abrir a janela do player.
+        self._timer.start(self.interval_min * 60_000)
+        QTimer.singleShot(45_000, self._tick)
 
     def _load(self):
         try:
@@ -4221,9 +4236,7 @@ class ReminderManager(QObject):
     def set_enabled(self, on):
         self.enabled = bool(on)
         self._save()
-        self._timer.stop()
-        if self.enabled:
-            self._timer.start(self.interval_min * 60_000)
+        self._sync_account_preferences({"enabled": self.enabled})
 
     def set_start_with_windows(self, on):
         self.start_with_windows = bool(on)
@@ -4232,9 +4245,9 @@ class ReminderManager(QObject):
     def set_interval(self, minutes):
         self.interval_min = max(5, int(minutes))
         self._save()
-        if self.enabled:
-            self._timer.stop()
-            self._timer.start(self.interval_min * 60_000)
+        self._timer.stop()
+        self._timer.start(self.interval_min * 60_000)
+        self._sync_account_preferences({"cooldownMinutes": self.interval_min})
 
     def request_now(self):
         self._tick(force=True)
@@ -4243,24 +4256,103 @@ class ReminderManager(QObject):
         QTimer.singleShot(max(1, int(minutes)) * 60_000, self.request_now)
 
     def _tick(self, force=False):
-        if not self.enabled or self._fetching:
+        if self._fetching:
             return
         today = datetime.now().date().isoformat()
         if self._daily_date != today:
             self._daily_date, self._daily_count = today, 0
             self._save()
-        if not force and (self._daily_count >= 3 or
-                          time.time() - self._last_sent_at < 4 * 3600):
-            return
         header = self._get_header() if self._get_header else None
         if not header:
             return
         self._fetching = True
-        threading.Thread(target=self._fetch_and_emit, args=(header,), daemon=True).start()
+        threading.Thread(target=self._fetch_and_emit, args=(header, force), daemon=True).start()
 
-    def _fetch_and_emit(self, header):
+    @staticmethod
+    def _inside_quiet_hours(now, start, end):
+        current = now.strftime("%H:%M")
+        start = str(start or "")
+        end = str(end or "")
+        if not re.fullmatch(r"\d{2}:\d{2}", start) or not re.fullmatch(r"\d{2}:\d{2}", end):
+            return False
+        if start == end:
+            return False
+        if start < end:
+            return start <= current < end
+        return current >= start or current < end
+
+    def _account_user(self, header):
+        hdrs = {"apikey": SUPABASE_ANON, "Authorization": header}
+        response = urlopen(Request(f"{SUPABASE_URL}/auth/v1/user", headers=hdrs), timeout=20)
+        return json.loads(response.read().decode())
+
+    def _account_preferences(self, header):
+        user = self._account_user(header)
+        metadata = user.get("user_metadata") or {}
+        cloud = metadata.get(self.ACCOUNT_PREFS_KEY)
+        prefs = dict(self.DEFAULT_ACCOUNT_PREFS)
+        if isinstance(cloud, dict):
+            prefs.update(cloud)
+        else:
+            # Contas antigas: preserva a opção local e passa a usar o mesmo
+            # esquema da web na primeira escrita.
+            prefs["enabled"] = self.enabled
+            prefs["cooldownMinutes"] = self.interval_min
+        return prefs
+
+    def _update_account_metadata(self, header, changes):
+        user = self._account_user(header)
+        metadata = dict(user.get("user_metadata") or {})
+        metadata.update(changes)
+        hdrs = {"apikey": SUPABASE_ANON, "Authorization": header,
+                "Content-Type": "application/json"}
+        body = json.dumps({"data": metadata}, ensure_ascii=False).encode("utf-8")
+        urlopen(Request(f"{SUPABASE_URL}/auth/v1/user", data=body, headers=hdrs,
+                        method="PUT"), timeout=20).read()
+
+    def _sync_account_preferences(self, changes):
+        header = self._get_header() if self._get_header else None
+        if not header:
+            return
+        def worker():
+            try:
+                user = self._account_user(header)
+                metadata = dict(user.get("user_metadata") or {})
+                prefs = dict(self.DEFAULT_ACCOUNT_PREFS)
+                existing = metadata.get(self.ACCOUNT_PREFS_KEY)
+                if isinstance(existing, dict):
+                    prefs.update(existing)
+                prefs.update(changes)
+                metadata[self.ACCOUNT_PREFS_KEY] = prefs
+                hdrs = {"apikey": SUPABASE_ANON, "Authorization": header,
+                        "Content-Type": "application/json"}
+                body = json.dumps({"data": metadata}, ensure_ascii=False).encode("utf-8")
+                urlopen(Request(f"{SUPABASE_URL}/auth/v1/user", data=body, headers=hdrs,
+                                method="PUT"), timeout=20).read()
+            except Exception as e:
+                log(f"reminder preference sync: {e}")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _fetch_and_emit(self, header, force=False):
         import base64
         try:
+            prefs = self._account_preferences(header)
+            self.preferences_changed.emit(dict(prefs))
+            self.enabled = bool(prefs.get("enabled", False))
+            self._save()
+            now = datetime.now()
+            days = prefs.get("reminderDays")
+            js_weekday = (now.weekday() + 1) % 7
+            cooldown = max(5, int(prefs.get("cooldownMinutes") or 240))
+            if not force:
+                if (not self.enabled or not bool(prefs.get("dueWordsReminder", True)) or
+                        (isinstance(days, list) and js_weekday not in days) or
+                        now.strftime("%H:%M") < str(prefs.get("reminderTime") or "00:00") or
+                        self._inside_quiet_hours(
+                            now, prefs.get("quietStart"), prefs.get("quietEnd")) or
+                        self._daily_count >= 3 or
+                        time.time() - self._last_sent_at < cooldown * 60):
+                    return
             tok = header.split(" ", 1)[1]
             pl = tok.split(".")[1]; pl += "=" * (-len(pl) % 4)
             uid = json.loads(base64.urlsafe_b64decode(pl).decode()).get("sub")
@@ -4314,14 +4406,16 @@ class ReminderManager(QObject):
         finally:
             self._fetching = False
 
-    def record_result(self, challenge, correct):
+    def record_result(self, challenge, correct, submitted=None):
         header = self._get_header() if self._get_header else None
         if not header or not challenge or not challenge.get("id"):
             return
+        submitted_value = None if submitted is None else str(submitted)
         threading.Thread(target=self._record_result_worker,
-                         args=(header, dict(challenge), bool(correct)), daemon=True).start()
+                         args=(header, dict(challenge), bool(correct), submitted_value),
+                         daemon=True).start()
 
-    def _record_result_worker(self, header, challenge, correct):
+    def _record_result_worker(self, header, challenge, correct, submitted=None):
         try:
             old_interval = max(0, int(challenge.get("interval") or 0))
             repetitions = max(0, int(challenge.get("repetitions") or 0))
@@ -4348,6 +4442,29 @@ class ReminderManager(QObject):
                     "Content-Type": "application/json", "Prefer": "return=minimal"}
             urlopen(Request(url, data=json.dumps(body).encode(), headers=hdrs,
                             method="PATCH"), timeout=20).read()
+            if submitted is not None:
+                user = self._account_user(header)
+                metadata = dict(user.get("user_metadata") or {})
+                queue = metadata.get(self.FEEDBACK_QUEUE_KEY)
+                if not isinstance(queue, list):
+                    queue = []
+                feedback = {
+                    "id": f"{challenge.get('id')}-{int(time.time() * 1000)}",
+                    "word": str(challenge.get("word") or ""),
+                    "prompt": str(challenge.get("prompt") or ""),
+                    "submitted": submitted,
+                    "expected": str(challenge.get("answer") or ""),
+                    "correct": bool(correct),
+                    "meaning": str(challenge.get("translation") or
+                                   challenge.get("definition") or ""),
+                    "answeredAt": datetime.now().isoformat(),
+                }
+                metadata[self.FEEDBACK_QUEUE_KEY] = (queue + [feedback])[-10:]
+                update_headers = {"apikey": SUPABASE_ANON, "Authorization": header,
+                                  "Content-Type": "application/json"}
+                update_body = json.dumps({"data": metadata}, ensure_ascii=False).encode("utf-8")
+                urlopen(Request(f"{SUPABASE_URL}/auth/v1/user", data=update_body,
+                                headers=update_headers, method="PUT"), timeout=20).read()
         except Exception as e:
             log(f"reminder result: {e}")
 
@@ -4442,7 +4559,9 @@ class ReviewChallengeDialog(QDialog):
             self.answer.setEnabled(False)
             self.later_btn.hide()
             self.check_btn.setText(T("review_done"))
-            self.answered.emit(self.challenge, True)
+            result = dict(self.challenge)
+            result["_submitted_answer"] = self.answer.text()
+            self.answered.emit(result, True)
             return
         if self._attempts < 2:
             self.feedback.setText(T("review_retry"))
@@ -4455,7 +4574,9 @@ class ReviewChallengeDialog(QDialog):
         self.answer.setEnabled(False)
         self.later_btn.hide()
         self.check_btn.setText(T("review_done"))
-        self.answered.emit(self.challenge, False)
+        result = dict(self.challenge)
+        result["_submitted_answer"] = self.answer.text()
+        self.answered.emit(result, False)
 
 
 class OnlineMediaWindow(QMainWindow):
@@ -6662,6 +6783,10 @@ class MainWindow(QMainWindow):
     # Entrega segura de resultados de threads worker para a GUI (queued).
     tracks_ready = pyqtSignal(object)   # (lista de segmentos)
     tracks_failed = pyqtSignal(str)     # (mensagem de erro)
+    inline_review_answered = pyqtSignal(object, str)
+    inline_review_snoozed = pyqtSignal()
+    inline_review_open = pyqtSignal()
+    inline_review_fallback = pyqtSignal(object, str)
 
     def __init__(self):
         super().__init__()
@@ -6695,6 +6820,11 @@ class MainWindow(QMainWindow):
             lambda: self.chat._get_token_header() if getattr(self, "chat", None) else None,
             self)
         self.reminder.review_ready.connect(self._show_review_notification)
+        self.reminder.preferences_changed.connect(self._apply_account_reminder_preferences)
+        self.inline_review_answered.connect(self._handle_inline_review_answer)
+        self.inline_review_snoozed.connect(self._snooze_pending_review)
+        self.inline_review_open.connect(self._open_pending_review)
+        self.inline_review_fallback.connect(self._show_tray_review_notification)
         self._autopause_on = False
         # ── Coach AI (responsibility calls) ──
         self.coach_mgr = CoachManager(self)
@@ -7270,7 +7400,7 @@ class MainWindow(QMainWindow):
         self.rem_check.setStyleSheet(
             f"QCheckBox{{color:{TXT};font-size:11px;background:transparent;spacing:6px;}}"
             f"QCheckBox::indicator{{width:15px;height:15px;border:1px solid {BRD};border-radius:4px;background:{ELV};}}"
-            f"QCheckBox::indicator:checked{{background:{ACC};border-color:{ACC};}}")
+            f"QCheckBox::indicator:checked{{background:#16a34a;border-color:#22c55e;}}")
         self.rem_check.toggled.connect(self._toggle_reminders)
         tl.addWidget(self.rem_check)
         rem_row = QHBoxLayout(); rem_row.setContentsMargins(0,0,0,0); rem_row.setSpacing(6)
@@ -9900,7 +10030,66 @@ class MainWindow(QMainWindow):
             tray.show()
         self._sync_windows_startup()
 
+    def _apply_account_reminder_preferences(self, prefs):
+        enabled = bool((prefs or {}).get("enabled", False))
+        cooldown = max(5, int((prefs or {}).get("cooldownMinutes") or 240))
+        if hasattr(self, "rem_check"):
+            self.rem_check.blockSignals(True)
+            self.rem_check.setChecked(enabled)
+            self.rem_check.blockSignals(False)
+        if hasattr(self, "rem_spin"):
+            self.rem_spin.blockSignals(True)
+            self.rem_spin.setValue(min(self.rem_spin.maximum(), cooldown))
+            self.rem_spin.blockSignals(False)
+        self.reminder.enabled = enabled
+        self.reminder.interval_min = cooldown
+        self.reminder._save()
+
     def _show_review_notification(self, challenge):
+        self._pending_review = challenge
+        if os.name == "nt":
+            threading.Thread(target=self._show_inline_review_toast,
+                             args=(dict(challenge),), daemon=True).start()
+            return
+        self._show_tray_review_notification(challenge, "")
+
+    def _show_inline_review_toast(self, challenge):
+        try:
+            from win11toast import toast
+            result = toast(
+                T("review_notification_title"),
+                str(challenge.get("prompt") or T("review_waiting")),
+                input={"id": "answer", "type": "text",
+                       "placeHolderContent": T("review_answer_label")},
+                buttons=[
+                    {"activationType": "background", "arguments": "submit",
+                     "content": T("review_check"), "hint-inputId": "answer"},
+                    {"activationType": "background", "arguments": "later",
+                     "content": T("review_later")},
+                ],
+                duration="long",
+                app_id=APP_NAME,
+                tag=f"review-{challenge.get('id', 'word')}",
+                group="lexio-review",
+                on_click=lambda value: value,
+                on_dismissed=lambda value: value,
+                on_failed=lambda value: value,
+            )
+            if not isinstance(result, dict):
+                return
+            action = str(result.get("arguments") or "")
+            if action == "later":
+                self.inline_review_snoozed.emit()
+            elif action == "submit":
+                answer = str((result.get("user_input") or {}).get("answer") or "")
+                self.inline_review_answered.emit(challenge, answer)
+            else:
+                self.inline_review_open.emit()
+        except Exception as e:
+            log(f"interactive toast: {e}")
+            self.inline_review_fallback.emit(challenge, str(e))
+
+    def _show_tray_review_notification(self, challenge, _error=""):
         self._pending_review = challenge
         tray = self._ensure_tray()
         if tray is None:
@@ -9910,6 +10099,29 @@ class MainWindow(QMainWindow):
         body = f"{challenge.get('prompt', T('review_waiting'))}\n{T('review_notification_click')}"
         tray.showMessage(T("review_notification_title"), body,
                          QSystemTrayIcon.Information, 18000)
+
+    def _handle_inline_review_answer(self, challenge, submitted):
+        correct = _review_answer_matches(submitted, challenge.get("answer", ""))
+        self.reminder.record_result(challenge, correct, submitted)
+        self._pending_review = None
+        expected = str(challenge.get("answer") or "")
+        if correct:
+            body = T("review_correct")
+        else:
+            body = T("review_expected", answer=expected)
+        threading.Thread(target=self._show_review_result_toast,
+                         args=(body, challenge), daemon=True).start()
+
+    @staticmethod
+    def _show_review_result_toast(body, challenge):
+        try:
+            from win11toast import notify
+            notify(T("review_notification_title"), str(body), duration="short",
+                   app_id=APP_NAME,
+                   tag=f"review-result-{challenge.get('id', 'word')}",
+                   group="lexio-review")
+        except Exception as e:
+            log(f"review result toast: {e}")
 
     def _open_pending_review(self):
         if self._review_dialog is not None and self._review_dialog.isVisible():
@@ -9929,7 +10141,8 @@ class MainWindow(QMainWindow):
         dlg.activateWindow()
 
     def _record_review_result(self, challenge, correct):
-        self.reminder.record_result(challenge, correct)
+        self.reminder.record_result(
+            challenge, correct, str(challenge.get("_submitted_answer") or ""))
         self._pending_review = None
 
     def _snooze_pending_review(self):
@@ -9948,7 +10161,7 @@ class MainWindow(QMainWindow):
             path = r"Software\Microsoft\Windows\CurrentVersion\Run"
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0,
                                 winreg.KEY_SET_VALUE) as key:
-                if self.reminder.start_with_windows and self.reminder.enabled:
+                if self.reminder.start_with_windows:
                     command = f'"{sys.executable}" --background'
                     winreg.SetValueEx(key, "LexioStudyPlayer", 0, winreg.REG_SZ, command)
                 else:

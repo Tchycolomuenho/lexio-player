@@ -16,6 +16,7 @@ _tts_hidden = (collect_submodules('edge_tts')
                + ['aiohttp', 'certifi', 'multidict', 'yarl', 'frozenlist',
                   'aiosignal', 'attr', 'attrs', 'async_timeout'])
 _tts_datas = collect_data_files('edge_tts') + collect_data_files('certifi')
+_toast_hidden = ['win11toast'] + collect_submodules('winrt')
 
 
 def _first_existing(*paths):
@@ -79,7 +80,7 @@ a = Analysis(
         (_libvlccore, '.'),
     ],
     datas=_datas,
-    hiddenimports=['vlc', 'i18n'] + _tts_hidden,
+    hiddenimports=['vlc', 'i18n'] + _tts_hidden + _toast_hidden,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=['rthook_vlc.py'],
