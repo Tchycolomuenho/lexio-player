@@ -2,7 +2,9 @@
 """
 Lexio Study Player v3.8.0 — VLC embutido (standalone) + Voz neural natural (edge-tts) + Aba Pronúncia + Imagens em grande
 """
-import os, sys, json, webbrowser, subprocess, threading, re, traceback, time, unicodedata
+import os, sys, json, webbrowser, subprocess, threading, re, traceback, time, unicodedata, html
+import i18n
+from i18n import T, set_lang, set_native, native_language_name
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -98,8 +100,8 @@ except Exception as e:
         _qa = QApplication(sys.argv)
         mb = QMessageBox()
         mb.setIcon(QMessageBox.Critical)
-        mb.setWindowTitle("Lexio Player - Erro de importação")
-        mb.setText(f"Falhou ao carregar o VLC:\n{e}")
+        mb.setWindowTitle(T("startup_import_title"))
+        mb.setText(T("startup_import_error", err=e))
         mb.setDetailedText(traceback.format_exc())
         mb.exec_()
     except:
@@ -336,8 +338,6 @@ SUPABASE_ANON ="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJ
 
 # ── i18n: UI traduzida; a língua é ESCOLHIDA pelo utilizador no player e fica
 # guardada localmente. Conteúdo (dicionário/chat) herda a língua nativa da conta.
-import i18n
-from i18n import T, set_lang, set_native, native_language_name
 try:
     import scene_agent   # cérebro do Scene Agent (deteção de missões + avaliação IA)
 except Exception as _e:
@@ -1104,7 +1104,7 @@ class PlayerEngine(QWidget):
     def _init_vlc(self):
         try:
             if not _VLC_PATH:
-                self.ph.setText("VLC nao encontrado\nhttps://videolan.org"); return
+                self.ph.setText(T("vlc_missing")); return
             # scaletempo2: estica o áudio no tempo MANTENDO o tom ao abrandar/acelerar,
             # com MUITO menos "cacos"/robótica que o scaletempo antigo (é o mesmo
             # algoritmo que os navegadores usam). É transparente a 1x — só atua quando a
@@ -1130,7 +1130,7 @@ class PlayerEngine(QWidget):
             self._timer.start(self._poll_ms)
             log("VLC OK")
         except Exception as e:
-            log(f"VLC init: {e}"); self.ph.setText(f"Erro VLC: {e}")
+            log(f"VLC init: {e}"); self.ph.setText(T("vlc_error", err=e))
 
     def _poll(self):
         if not self._player: return
@@ -3241,12 +3241,12 @@ class LoginDialog(QDialog):
             data = json.loads(r.read().decode())
             url = data.get("url")
             if url:
-                self.status.setText("A redirecionar para Google...")
+                self.status.setText(T("login_redirecting"))
                 self.browser.setUrl(QUrl(url))
             else:
-                self.status.setText("Erro: URL de login nao encontrado")
+                self.status.setText(T("login_url_missing"))
         except Exception as e:
-            self.status.setText(f"Erro de rede: {e}")
+            self.status.setText(T("login_network_error", err=e))
             log(f"LoginDialog: {e}")
 
     def _on_url(self, url):
@@ -3257,7 +3257,7 @@ class LoginDialog(QDialog):
         # Check if we landed on the app URL with hash fragment containing tokens
         fragment = url.fragment()
         if fragment and "access_token=" in fragment:
-            self.status.setText("Autenticacao recebida!")
+            self.status.setText(T("login_auth_received"))
             log("LoginDialog: access_token detected in URL fragment")
 
             # Parse the hash fragment
@@ -3282,12 +3282,12 @@ class LoginDialog(QDialog):
                 log("LoginDialog: token captured successfully")
                 QTimer.singleShot(500, self.accept)
             else:
-                self.status.setText("Token vazio — tenta novamente")
+                self.status.setText(T("login_empty_token"))
                 log("LoginDialog: empty access_token")
 
         # Also check for error in URL query
         if "error=" in url_str and "lexio-app-five.vercel.app" in url_str:
-            self.status.setText("Erro de autenticacao")
+            self.status.setText(T("login_auth_error"))
             log(f"LoginDialog: auth error in URL")
 
     def get_auth_data(self):
@@ -3304,7 +3304,10 @@ class LoginDialog(QDialog):
 # the user's real browser and catch the redirect on a tiny local HTTP server.
 # ═══════════════════════════════════════════════════════════════════════════
 
-_LOGIN_DONE_HTML = """<!doctype html><html><head><meta charset="utf-8">
+def _login_done_html():
+    title = html.escape(T("login_browser_done_title"))
+    body = html.escape(T("login_browser_done_body"))
+    return f"""<!doctype html><html><head><meta charset="utf-8">
 <title>Lexio Player</title><style>
 html,body{height:100%;margin:0}
 body{background:#121212;color:#fff;font-family:'Inter','Segoe UI',sans-serif;
@@ -3314,8 +3317,8 @@ border-radius:14px;background:#1a1a1a}
 .t{font-size:22px;font-weight:600;letter-spacing:.3px}
 .s{color:rgba(255,255,255,.6);margin-top:10px;font-size:14px}
 </style></head><body><div class="card">
-<div class="t">Sessao iniciada com sucesso</div>
-<div class="s">Podes fechar este separador e voltar ao Lexio Player.</div>
+<div class="t">{title}</div>
+<div class="s">{body}</div>
 </div></body></html>"""
 
 
@@ -3360,7 +3363,7 @@ class _OAuthCatcher:
                         "saved": datetime.now().isoformat(),
                     }
                     log("OAuthCatcher: access_token received on loopback")
-                body = _LOGIN_DONE_HTML.encode("utf-8")
+                body = _login_done_html().encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -3590,12 +3593,12 @@ class ChatPanel(QWidget):
         if self._token and self._token.get("access_token"):
             reply = QMessageBox.question(
                 None, "Lexio Player",
-                "Já tens sessão iniciada.\n\nDesejas terminar sessão?",
+                T("session_already_signed_in"),
                 QMessageBox.Yes | QMessageBox.No
             )
             if reply == QMessageBox.Yes:
                 self._clear_token()
-                self.login_btn.setText("Login")
+                self.login_btn.setText(T("login"))
                 self._add_msg(T("session_ended"), "system")
             return
 
@@ -3873,7 +3876,7 @@ class ChatPanel(QWidget):
                 log(f"Chat got response: {c[:60] if c else 'empty'}...")
                 # Deliver to the GUI thread via queued signal (QTimer from a worker
                 # thread does NOT fire — it has no event loop).
-                self.chat_result.emit(c.strip() or "Sem resposta", None, lc, False)
+                self.chat_result.emit(c.strip() or T("chat_no_response"), None, lc, False)
             except HTTPError as e:
                 err_body = ""
                 try: err_body = e.read().decode()[:200]
@@ -3881,11 +3884,11 @@ class ChatPanel(QWidget):
                 log(f"Chat err: {e.code} {err_body}")
                 if e.code == 401:
                     self._clear_token()  # file/attr op — safe off the GUI thread
-                    self.chat_result.emit(None, "Faz login para usar o chat IA.", lc, True)
+                    self.chat_result.emit(None, T("chat_login_required"), lc, True)
                 elif e.code == 402:
-                    self.chat_result.emit(None, "Atingiste o limite grátis de hoje. Subscreve em lexio.app para chat ilimitado.", lc, False)
+                    self.chat_result.emit(None, T("chat_free_limit"), lc, False)
                 elif e.code == 403:
-                    self.chat_result.emit(None, "Sem subscrição ativa. Acede a lexio.app para premium.", lc, False)
+                    self.chat_result.emit(None, T("chat_subscription_required"), lc, False)
                 else:
                     self.chat_result.emit(None, str(e), lc, False)
             except Exception as e:
@@ -3947,11 +3950,11 @@ class ChatPanel(QWidget):
         try: lc.deleteLater()
         except Exception: pass
         if relogin:
-            self.login_btn.setText("Login")
+            self.login_btn.setText(T("login"))
         if err:
-            self._add_msg(f"Erro: {err}", "system")
+            self._add_msg(T("scene_error", err=err), "system")
         else:
-            self._add_msg(resp or "Sem resposta", "assistant")
+            self._add_msg(resp or T("chat_no_response"), "assistant")
             # Persist the assistant turn so the conversation keeps context.
             if resp:
                 self._messages.append({"role": "assistant", "content": resp})
@@ -4046,7 +4049,7 @@ class ChatPanel(QWidget):
         if not header:
             self._add_msg(T("need_login_vocab"), "system")
             return
-        self._add_msg(f"A adicionar “{text[:40]}” ao teu vocabulário…", "system")
+        self._add_msg(f"{T('add_vocab')}: “{text[:40]}”…", "system")
         threading.Thread(target=self._promote_worker,
                          args=(text, header, note, translation), daemon=True).start()
 
@@ -4103,9 +4106,9 @@ class ChatPanel(QWidget):
 
     def _on_promote_result(self, word, err):
         if err:
-            self._add_msg(f"Não consegui adicionar “{word[:30]}”: {err}", "system")
+            self._add_msg(f"{T('scene_error', err=err)} — “{word[:30]}”", "system")
         else:
-            self._add_msg(f"Adicionado: “{word[:30]}” ao teu vocabulário principal.", "system")
+            self._add_msg(f"{T('saved_flash', where=T('menu_add_vocab'))}: “{word[:30]}”", "system")
 
     # ── Sync a "+"-saved word to the cloud as PENDING (table saved_words) ──
     def sync_saved_word(self, text, video=""):
@@ -6722,7 +6725,7 @@ class SceneMissionDialog(QDialog):
                              f"border-radius:8px;padding:10px 12px;")
             lo.addWidget(tl)
 
-        self.answer = QTextEdit(); self.answer.setPlaceholderText("Escreve (ou dita) a tua resposta...")
+        self.answer = QTextEdit(); self.answer.setPlaceholderText(T("scene_answer_placeholder"))
         self.answer.setStyleSheet(f"QTextEdit{{background:{ELV};color:{TXT};border:1px solid {BRD};"
                                   f"border-radius:8px;padding:10px;font-size:13px;font-family:'Inter','Segoe UI',sans-serif;}}")
         self.answer.setMinimumHeight(90)
@@ -6734,12 +6737,12 @@ class SceneMissionDialog(QDialog):
         lo.addStretch()
 
         row = QHBoxLayout(); row.setSpacing(8)
-        self.skip_btn = QPushButton("Saltar")
+        self.skip_btn = QPushButton(T("scene_skip"))
         self.skip_btn.setCursor(Qt.PointingHandCursor)
         self.skip_btn.setStyleSheet(f"QPushButton{{background:transparent;color:{TMT};border:1px solid {BRD};"
                                     f"border-radius:8px;padding:9px 16px;font-size:12px;}}QPushButton:hover{{color:{TXT};}}")
         self.skip_btn.clicked.connect(self.reject)
-        self.go_btn = QPushButton("Avaliar"); self.go_btn.setCursor(Qt.PointingHandCursor)
+        self.go_btn = QPushButton(T("scene_evaluate")); self.go_btn.setCursor(Qt.PointingHandCursor)
         self.go_btn.setStyleSheet(f"QPushButton{{background:{ACC};color:{ON_ACC};border:none;border-radius:8px;"
                                   f"padding:9px 20px;font-size:13px;font-weight:700;}}QPushButton:hover{{background:{ACC_HOVER};}}")
         self.go_btn.clicked.connect(self._evaluate)
@@ -6751,7 +6754,7 @@ class SceneMissionDialog(QDialog):
         ans = self.answer.toPlainText().strip()
         if not ans:
             self.reject(); return
-        self.go_btn.setEnabled(False); self.go_btn.setText("A avaliar...")
+        self.go_btn.setEnabled(False); self.go_btn.setText(T("scene_evaluating"))
         def work():
             try:
                 res = scene_agent.evaluate_scene_mission(
@@ -6762,8 +6765,8 @@ class SceneMissionDialog(QDialog):
                     api_base=LEXIO_API, auth_header=self._auth)
             except Exception as e:
                 log(f"scene mission eval: {type(e).__name__}: {e}")
-                res = {"score": 0, "feedback": f"Erro: {e}", "ai_graded": False}
-            self._eval_ready.emit(res or {"score": 0, "feedback": "Sem resposta da IA.", "ai_graded": False})
+                res = {"score": 0, "feedback": T("scene_error", err=e), "ai_graded": False}
+            self._eval_ready.emit(res or {"score": 0, "feedback": T("scene_no_ai_response"), "ai_graded": False})
         threading.Thread(target=work, daemon=True).start()
 
     def _on_eval(self, res):
@@ -6773,9 +6776,9 @@ class SceneMissionDialog(QDialog):
         if res.get("feedback"):
             parts.append(f"<span style='color:{TMT}'>{res['feedback']}</span>")
         if res.get("corrected"):
-            parts.append(f"<span style='color:{TS2}'>Versão melhor: <i>{res['corrected']}</i></span>")
+            parts.append(f"<span style='color:{TS2}'>{T('scene_better_version')} <i>{res['corrected']}</i></span>")
         self.fb.setText("<br><br>".join(parts)); self.fb.show()
-        self.go_btn.setText("Continuar filme"); self.go_btn.setEnabled(True)
+        self.go_btn.setText(T("scene_continue_movie")); self.go_btn.setEnabled(True)
         self.go_btn.clicked.disconnect(); self.go_btn.clicked.connect(self.accept)
 
 
@@ -7223,7 +7226,7 @@ class MainWindow(QMainWindow):
         self._tools_hdr_lbl.setStyleSheet(f"color:{TMT};font-size:10px;font-weight:600;background:transparent;")
         self.tools_toggle = QPushButton("\u25be")
         self.tools_toggle.setFixedSize(28,26)
-        self.tools_toggle.setToolTip("Recolher ou expandir a barra inferior (navegacao, controles, ferramentas)")
+        self.tools_toggle.setToolTip(T("bottom_bar_toggle_tip"))
         self.tools_toggle.setStyleSheet(
             f"QPushButton{{background:transparent;border:none;color:{TS2};font-size:13px;"
             f"border-radius:13px;font-weight:bold;}}"
@@ -7453,6 +7456,10 @@ class MainWindow(QMainWindow):
         
         # ── Right: Chat ──
         self.chat = ChatPanel(self)
+        self._subscription_status = None
+        self._subscription_checked_at = 0.0
+        self.chat.login_result.connect(lambda *_: QTimer.singleShot(1200, self._refresh_subscription_status))
+        QTimer.singleShot(900, self._refresh_subscription_status)
         self.chat.speak_requested.connect(self._speak_sub_slow)
         self.chat.user_sent.connect(self._on_chat_user_sent)
         self.chat.setMinimumWidth(300)
@@ -7495,7 +7502,7 @@ class MainWindow(QMainWindow):
         # Status bar
         sb = QStatusBar()
         sb.setStyleSheet(f"QStatusBar{{background:{SRF};color:{TMT};border-top:1px solid {BRD};font-size:11px;padding:2px 12px;}}")
-        self.sbl = QLabel("Pronto"); self.sbl.setStyleSheet("background:transparent;color:#717171;")
+        self.sbl = QLabel(T("ready")); self.sbl.setStyleSheet("background:transparent;color:#717171;")
         sb.addWidget(self.sbl)
         self.plcnt = QLabel(""); self.plcnt.setStyleSheet("background:transparent;color:#717171;")
         sb.addPermanentWidget(self.plcnt)
@@ -9114,23 +9121,42 @@ class MainWindow(QMainWindow):
         self._auto_tutor_count = 0
         self._save_media_prefs(auto_tutor=self._auto_tutor)
 
-    def _auth_payload(self):
-        import base64
-        try:
-            header = self.chat._get_token_header() if hasattr(self, "chat") else None
-            if not header:
-                return {}
-            token = header.split(" ", 1)[1]
-            part = token.split(".")[1]
-            part += "=" * (-len(part) % 4)
-            return json.loads(base64.urlsafe_b64decode(part).decode())
-        except Exception:
-            return {}
-
     def _is_premium_account(self):
-        payload = self._auth_payload()
-        meta = payload.get("user_metadata") or {}
-        return str(meta.get("subscription_status") or "").lower() == "active"
+        age = time.time() - float(getattr(self, "_subscription_checked_at", 0) or 0)
+        trusted = getattr(self, "_subscription_status", None)
+        if trusted is not None and age < 300:
+            return trusted == "active"
+        self._refresh_subscription_status()
+        # Never unlock paid features from client-editable JWT metadata. Until the
+        # authenticated server endpoint answers, the account remains on Free.
+        return False
+
+    def _refresh_subscription_status(self):
+        if getattr(self, "_subscription_refreshing", False):
+            return
+        header = self.chat._get_token_header() if hasattr(self, "chat") else None
+        if not header:
+            self._subscription_status = "inactive"
+            self._subscription_checked_at = time.time()
+            return
+        self._subscription_refreshing = True
+
+        def work():
+            try:
+                request = Request(
+                    f"{LEXIO_API}/api/stripe?action=status",
+                    headers={"Authorization": header, "User-Agent": APP_NAME})
+                data = json.loads(urlopen(request, timeout=15).read().decode())
+                status = str(data.get("status") or "inactive").lower()
+                self._subscription_status = "active" if status in ("active", "trialing") else status
+                self._subscription_checked_at = time.time()
+                log(f"Subscription status refreshed: {self._subscription_status}")
+            except Exception as e:
+                log(f"Subscription status refresh failed: {e}")
+            finally:
+                self._subscription_refreshing = False
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _auto_tutor_budget_available(self):
         if self._is_premium_account():
@@ -9871,7 +9897,7 @@ class MainWindow(QMainWindow):
             self.sub_icon.setToolTip(T("subs_loaded_count", n=srt))
         elif vlc_tracks > 0:
             self.sub_icon.setText(f"VLC {vlc_tracks}")
-            self.sub_icon.setToolTip(f"{vlc_tracks} faixas VLC")
+            self.sub_icon.setToolTip(T("vlc_tracks", n=vlc_tracks))
         else:
             self.sub_icon.setText("")
             self.sub_icon.setToolTip(T("subs_none"))
@@ -10225,11 +10251,11 @@ class MainWindow(QMainWindow):
             r = urlopen(Request("https://github.com/Tchycolomuenho/lexio-player/releases/latest/download/version.txt", headers={'User-Agent':APP_NAME}), timeout=5)
             v = r.read().decode().strip()
             if v and v != APP_VERSION:
-                if QMessageBox.question(self, T("dlg_update"), f"Nova: {v}\nDescarregar?", QMessageBox.Yes|QMessageBox.No) == QMessageBox.Yes:
+                if QMessageBox.question(self, T("dlg_update"), f"{T('dlg_update')}: {v}\n{T('subsearch_downloading')}?", QMessageBox.Yes|QMessageBox.No) == QMessageBox.Yes:
                     webbrowser.open("https://github.com/Tchycolomuenho/lexio-player/releases/latest")
         except: pass
     def _about(self):
-        QMessageBox.about(self, APP_NAME, f"<div style='text-align:center;'><h2 style='color:{ACC};'>{APP_NAME}</h2><p style='color:{TS2};'>v{APP_VERSION}</p><p style='color:{TMT};'>VLC + Chat IA</p></div>")
+        QMessageBox.about(self, APP_NAME, f"<div style='text-align:center;'><h2 style='color:{ACC};'>{APP_NAME}</h2><p style='color:{TS2};'>v{APP_VERSION}</p><p style='color:{TMT};'>VLC + {T('chat_ai')}</p></div>")
 
     def _set_vision_key(self):
         """Ativa a análise de imagem GRATUITA: o utilizador cola uma chave do
@@ -10501,9 +10527,9 @@ class CoachDialog(QDialog):
         layout.setContentsMargins(40, 40, 40, 40)
 
         title_text = {
-            "calm": "Revisão curta e honesta",
-            "firm": "Lexio na linha — chega de adiar",
-            "maximum": "PRESSÃO MÁXIMA — foco total!",
+            "calm": T("coach_title_calm"),
+            "firm": T("coach_title_firm"),
+            "maximum": T("coach_title_maximum"),
         }.get(self.level, "Lexio Coach")
 
         title = QLabel(f"<h2 style='color:{ACC};margin:0'>{title_text}</h2>")
@@ -10515,7 +10541,7 @@ class CoachDialog(QDialog):
         self.timer_label.setAlignment(Qt.AlignCenter)
         layout.addWidget(self.timer_label)
 
-        prompt = QLabel(f"<p style='font-size:16px;color:{TMT};text-align:center;margin:0'>Traduz ou usa a palavra:</p>")
+        prompt = QLabel(f"<p style='font-size:16px;color:{TMT};text-align:center;margin:0'>{T('coach_prompt')}</p>")
         prompt.setAlignment(Qt.AlignCenter)
         prompt.setWordWrap(True)
         layout.addWidget(prompt)
@@ -10528,21 +10554,21 @@ class CoachDialog(QDialog):
         btn_layout = QHBoxLayout()
         btn_layout.setSpacing(12)
 
-        pass_btn = QPushButton("✓ Passei")
+        pass_btn = QPushButton(T("coach_passed"))
         pass_btn.setObjectName("passBtn")
         pass_btn.clicked.connect(lambda: self._done("passed"))
         btn_layout.addWidget(pass_btn)
 
-        fail_btn = QPushButton("✗ Falhei")
+        fail_btn = QPushButton(T("coach_failed"))
         fail_btn.setObjectName("failBtn")
         fail_btn.clicked.connect(lambda: self._done("failed"))
         btn_layout.addWidget(fail_btn)
 
-        skip_btn = QPushButton("Saltar")
+        skip_btn = QPushButton(T("coach_skip"))
         skip_btn.clicked.connect(lambda: self._done("skipped"))
         btn_layout.addWidget(skip_btn)
 
-        cancel_btn = QPushButton("Cancelar (+ dívida)")
+        cancel_btn = QPushButton(T("coach_cancel_debt"))
         cancel_btn.clicked.connect(lambda: self._done("cancelled"))
         btn_layout.addWidget(cancel_btn)
 
@@ -10729,8 +10755,8 @@ def main():
             from PyQt5.QtWidgets import QMessageBox
             mb = QMessageBox()
             mb.setIcon(QMessageBox.Critical)
-            mb.setWindowTitle("Lexio Player - Erro")
-            mb.setText(f"Ocorreu um erro ao iniciar:\n{e}")
+            mb.setWindowTitle(T("startup_error_title"))
+            mb.setText(T("startup_error", err=e))
             mb.setDetailedText(traceback.format_exc())
             mb.exec_()
         except: pass

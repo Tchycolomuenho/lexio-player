@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Pré-gera as traduções de UI para TODAS as línguas oferecidas (não embutidas) e
+"""Pré-gera as traduções de UI para TODAS as línguas oferecidas e
 grava em i18n-bundled/ui_<code>.json, para irem no instalador e funcionarem offline
 sem depender da IA em runtime. Resumível: salta chaves já traduzidas; pode-se correr
 várias vezes."""
 import os, sys, json, time, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import i18n
+import re
 
 LEXIO_API = os.environ.get("LEXIO_API", "https://lexio-app-five.vercel.app")
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "i18n-bundled")
@@ -13,7 +14,11 @@ os.makedirs(OUT, exist_ok=True)
 BATCH = 90
 
 BASE = i18n.base_strings()
-TODO = [i18n._norm(c) for c, _ in i18n.LANGUAGE_CHOICES if i18n._norm(c) not in i18n.SUPPORTED]
+TODO = [i18n._norm(c) for c, _ in i18n.LANGUAGE_CHOICES if i18n._norm(c) != "en"]
+
+
+def placeholders(value):
+    return sorted(re.findall(r"\{[^{}]+\}", str(value or "")))
 
 
 def translate_batch(lang_en, subset):
@@ -35,11 +40,18 @@ def translate_batch(lang_en, subset):
         raw = d["choices"][0].get("message", {}).get("content", "")
     raw = raw.strip().strip("`")
     mapping = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
-    return {k: str(v) for k, v in mapping.items() if k in subset and v}
+    output = {k: str(v).strip() for k, v in mapping.items() if k in subset and str(v).strip()}
+    if set(output) != set(subset):
+        raise RuntimeError(f"missing keys: {len(output)}/{len(subset)}")
+    for key, source in subset.items():
+        if placeholders(output[key]) != placeholders(source):
+            raise RuntimeError(f"placeholder mismatch: {key}")
+    return output
 
 
 def main():
     total = len(TODO)
+    failures = []
     for n, code in enumerate(TODO, 1):
         path = os.path.join(OUT, "ui_%s.json" % code)
         have = {}
@@ -60,18 +72,24 @@ def main():
             for attempt in (1, 2, 3):
                 try:
                     out = translate_batch(lang_en, subset)
-                    if len(out) >= max(1, len(subset) // 2):
-                        have.update(out)
-                        json.dump(have, open(path, "w", encoding="utf-8"), ensure_ascii=False)
-                        print(f"    +{len(out)} (lote {i//BATCH+1}, total {len(have)}/{len(BASE)})", flush=True)
-                        break
-                    raise RuntimeError(f"poucas chaves: {len(out)}/{len(subset)}")
+                    have.update(out)
+                    json.dump(have, open(path, "w", encoding="utf-8"), ensure_ascii=False)
+                    print(f"    +{len(out)} (lote {i//BATCH+1}, total {len(have)}/{len(BASE)})", flush=True)
+                    break
                 except Exception as e:
                     print(f"    tentativa {attempt} falhou: {e}", flush=True)
                     time.sleep(2 * attempt)
+            else:
+                failures.append(f"{code}:{keys[0]}..{keys[-1]}")
+        unresolved = [key for key in BASE if key not in have]
+        if unresolved:
+            failures.append(f"{code}:{len(unresolved)} unresolved")
     print("=== PREGEN DONE ===", flush=True)
     done = sum(1 for c in TODO if os.path.exists(os.path.join(OUT, "ui_%s.json" % c)))
     print(f"ficheiros: {done}/{total}", flush=True)
+    if failures:
+        print("INCOMPLETE: " + ", ".join(failures), flush=True)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

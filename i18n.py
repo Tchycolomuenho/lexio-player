@@ -3,18 +3,18 @@
 i18n do Lexio Study Player.
 
 A UI do player era 100% em português fixo. Este módulo dá-lhe tradução para as
-mesmas 12 línguas da app web (en, pt, es, fr, de, it, nl, zh, ja, ko, ru, ar).
+mesmas 13 línguas principais da app web e para os pacotes extra do instalador.
 
 Uso:
     from i18n import T, set_lang, native_language_name
     set_lang("en")            # define a língua da UI (herdada da conta web)
     btn.setText(T("add_vocab"))
 
-Resolução de string: língua atual -> inglês -> a própria chave. Por isso uma
-chave sem tradução numa língua cai para inglês (nunca fica partida).
+Resolução de string: língua atual -> pacote offline -> inglês -> chave. A
+auditoria de integridade impede que um pacote incompleto seja publicado.
 """
 
-SUPPORTED = ["en", "pt", "es", "fr", "de", "it", "nl", "zh", "ja", "ko", "ru", "ar"]
+SUPPORTED = ["en", "pt", "es", "fr", "de", "it", "nl", "zh", "ja", "ko", "ru", "ar", "fa"]
 
 # Línguas escritas da direita para a esquerda — a UI tem de inverter o layout
 # (igual ao data-rtl/dir da app web). Aplica-se à língua de APRESENTAÇÃO.
@@ -29,7 +29,7 @@ def is_rtl(code):
 LANG_NAMES = {
     "en": "English", "pt": "European Portuguese", "es": "Spanish", "fr": "French",
     "de": "German", "it": "Italian", "nl": "Dutch", "zh": "Mandarin Chinese",
-    "ja": "Japanese", "ko": "Korean", "ru": "Russian", "ar": "Arabic",
+    "ja": "Japanese", "ko": "Korean", "ru": "Russian", "ar": "Arabic", "fa": "Persian",
 }
 
 import os, json
@@ -80,16 +80,17 @@ def has_language(code):
     """True se a língua tem tradução disponível: embutida, em memória, em cache do
     user, ou pré-gerada no instalador."""
     code = _norm(code)
-    if code in SUPPORTED or code in _extra:
+    if code in _extra:
         return True
     for f in _candidate_files(code):
         if f and os.path.exists(f):
             try:
-                _extra[code] = json.load(open(f, encoding="utf-8"))
+                with open(f, encoding="utf-8") as bundle:
+                    _extra[code] = json.load(bundle)
                 return True
             except Exception:
                 pass
-    return False
+    return code in SUPPORTED
 
 
 def register_translations(code, mapping, persist=True, merge=False):
@@ -113,16 +114,17 @@ def register_translations(code, mapping, persist=True, merge=False):
 
 
 def missing_ui_keys(code):
-    """Chaves de UI que faltam numa língua. Para as 12 embutidas não falta nada
-    (caem para inglês no pior caso). Para línguas traduzidas pela IA, devolve as
-    chaves de base que ainda não estão na cache — para um top-up só do que falta
-    (ex.: chaves novas adicionadas depois de a língua já ter sido traduzida)."""
+    """Devolve todas as chaves sem tradução embutida ou no pacote carregado.
+
+    Os idiomas principais também são auditados: cair silenciosamente para
+    inglês é uma tradução ausente, não prova de que o idioma esteja completo.
+    """
     code = _norm(code)
-    if not code or code in SUPPORTED:
+    if not code or code == "en":
         return []
     has_language(code)   # carrega a cache para _extra, se existir
     have = _extra.get(code) or {}
-    return [k for k in base_strings() if k not in have]
+    return [k for k in base_strings() if not STRINGS.get(k, {}).get(code) and k not in have]
 
 
 def base_strings():
@@ -136,7 +138,7 @@ def set_lang(code):
     code = _norm(code)
     if not code:
         return
-    if code in SUPPORTED or has_language(code):
+    if has_language(code):
         _current = code
     # senão: mantém a atual (o player pede tradução IA e volta a chamar set_lang)
 
@@ -1181,14 +1183,14 @@ STRINGS = {
 LANGUAGE_CHOICES = [
     ("en", "English"), ("pt", "Português"), ("es", "Español"), ("fr", "Français"),
     ("de", "Deutsch"), ("it", "Italiano"), ("nl", "Nederlands"), ("zh", "中文"),
-    ("ja", "日本語"), ("ko", "한국어"), ("ru", "Русский"), ("ar", "العربية"),
+    ("ja", "日本語"), ("ko", "한국어"), ("ru", "Русский"), ("ar", "العربية"), ("fa", "فارسی"),
     # — traduzidas pela IA on-demand —
     ("hi", "हिन्दी"), ("bn", "বাংলা"), ("pa", "ਪੰਜਾਬੀ"), ("ur", "اردو"),
     ("id", "Bahasa Indonesia"), ("ms", "Bahasa Melayu"), ("vi", "Tiếng Việt"),
     ("th", "ไทย"), ("tr", "Türkçe"), ("pl", "Polski"), ("uk", "Українська"),
     ("ro", "Română"), ("el", "Ελληνικά"), ("cs", "Čeština"), ("sv", "Svenska"),
     ("da", "Dansk"), ("fi", "Suomi"), ("no", "Norsk"), ("hu", "Magyar"),
-    ("he", "עברית"), ("fa", "فارسی"), ("sw", "Kiswahili"), ("yo", "Yorùbá"),
+    ("he", "עברית"), ("sw", "Kiswahili"), ("yo", "Yorùbá"),
     ("ig", "Igbo"), ("ha", "Hausa"), ("zu", "isiZulu"), ("am", "አማርኛ"),
     ("ta", "தமிழ்"), ("te", "తెలుగు"), ("mr", "मराठी"), ("gu", "ગુજરાતી"),
     ("kn", "ಕನ್ನಡ"), ("ml", "മലയാളം"), ("fil", "Filipino"), ("my", "မြန်မာ"),
@@ -1282,6 +1284,48 @@ STRINGS.update({
     "later": {"en": "Later", "pt": "Mais tarde", "es": "Más tarde", "fr": "Plus tard",
               "de": "Später", "it": "Più tardi", "nl": "Later", "zh": "稍后",
               "ja": "後で", "ko": "나중에", "ru": "Позже", "ar": "لاحقًا"},
+})
+
+# Visible desktop-only flows added after the original translation table. Keeping
+# them here makes the bundled-language top-up include them automatically.
+STRINGS.update({
+    "login_redirecting": {"en": "Redirecting to Google...", "pt": "A redirecionar para o Google..."},
+    "login_url_missing": {"en": "Login URL was not found.", "pt": "Não foi encontrado o endereço de login."},
+    "login_network_error": {"en": "Network error: {err}", "pt": "Erro de rede: {err}"},
+    "login_auth_received": {"en": "Authentication received!", "pt": "Autenticação recebida!"},
+    "login_empty_token": {"en": "Empty login token. Try again.", "pt": "Token de login vazio. Tenta novamente."},
+    "login_auth_error": {"en": "Authentication error.", "pt": "Erro de autenticação."},
+    "login_browser_done_title": {"en": "Signed in successfully", "pt": "Sessão iniciada com sucesso"},
+    "login_browser_done_body": {"en": "You can close this tab and return to Lexio Player.", "pt": "Podes fechar este separador e voltar ao Lexio Player."},
+    "chat_no_response": {"en": "No response", "pt": "Sem resposta"},
+    "chat_login_required": {"en": "Sign in to use AI chat.", "pt": "Inicia sessão para usar o chat IA."},
+    "chat_free_limit": {"en": "You reached today's free limit. Open Lexio to upgrade.", "pt": "Atingiste o limite gratuito de hoje. Abre a Lexio para atualizar o plano."},
+    "chat_subscription_required": {"en": "Premium is not active. Open Lexio to manage your plan.", "pt": "O Premium não está ativo. Abre a Lexio para gerir o teu plano."},
+    "scene_answer_placeholder": {"en": "Write or dictate your answer...", "pt": "Escreve ou dita a tua resposta..."},
+    "scene_skip": {"en": "Skip", "pt": "Saltar"},
+    "scene_evaluate": {"en": "Evaluate", "pt": "Avaliar"},
+    "scene_evaluating": {"en": "Evaluating...", "pt": "A avaliar..."},
+    "scene_error": {"en": "Error: {err}", "pt": "Erro: {err}"},
+    "scene_no_ai_response": {"en": "No AI response.", "pt": "Sem resposta da IA."},
+    "scene_better_version": {"en": "Better version:", "pt": "Versão melhor:"},
+    "scene_continue_movie": {"en": "Continue movie", "pt": "Continuar filme"},
+    "bottom_bar_toggle_tip": {"en": "Collapse or expand the bottom navigation, controls and tools bar", "pt": "Recolher ou expandir a barra inferior de navegação, controlos e ferramentas"},
+    "vlc_tracks": {"en": "{n} VLC subtitle tracks", "pt": "{n} faixas de legendas VLC"},
+    "coach_title_calm": {"en": "A short, honest review", "pt": "Revisão curta e honesta"},
+    "coach_title_firm": {"en": "Lexio calling — no more delays", "pt": "Lexio na linha — chega de adiar"},
+    "coach_title_maximum": {"en": "MAXIMUM PRESSURE — full focus!", "pt": "PRESSÃO MÁXIMA — foco total!"},
+    "coach_prompt": {"en": "Translate or use this word:", "pt": "Traduz ou usa a palavra:"},
+    "coach_passed": {"en": "✓ I passed", "pt": "✓ Passei"},
+    "coach_failed": {"en": "✗ I failed", "pt": "✗ Falhei"},
+    "coach_skip": {"en": "Skip", "pt": "Saltar"},
+    "coach_cancel_debt": {"en": "Cancel (+ debt)", "pt": "Cancelar (+ dívida)"},
+    "session_already_signed_in": {"en": "You are already signed in.\n\nDo you want to sign out?", "pt": "Já tens sessão iniciada.\n\nDesejas terminar sessão?"},
+    "vlc_missing": {"en": "VLC was not found\nhttps://videolan.org", "pt": "O VLC não foi encontrado\nhttps://videolan.org"},
+    "vlc_error": {"en": "VLC error: {err}", "pt": "Erro do VLC: {err}"},
+    "startup_import_title": {"en": "Lexio Player — import error", "pt": "Lexio Player — erro de importação"},
+    "startup_import_error": {"en": "VLC could not be loaded:\n{err}", "pt": "Não foi possível carregar o VLC:\n{err}"},
+    "startup_error_title": {"en": "Lexio Player — startup error", "pt": "Lexio Player — erro ao iniciar"},
+    "startup_error": {"en": "An error occurred during startup:\n{err}", "pt": "Ocorreu um erro ao iniciar:\n{err}"},
 })
 
 STRINGS.update({
